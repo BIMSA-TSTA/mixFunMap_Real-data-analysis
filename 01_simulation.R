@@ -8,8 +8,9 @@ rho_levels <- c(.05,.08,.10,.12,.15)
 assert_v3 <- function() {
   ns <- loadNamespace("mixFunMap")
   found <- as.character(getNamespaceVersion(ns))
-  if(found!="0.1.0.9005.5")
-    stop("This analysis requires mixFunMap (0.1.0.9005.5). Loaded ",found,
+  required <- "0.1.1"
+  if(found!=required)
+    stop("This analysis requires mixFunMap (",required,"). Loaded ",found,
          ". See the installation instructions in README.md, then restart R.")
   invisible(found)
 }

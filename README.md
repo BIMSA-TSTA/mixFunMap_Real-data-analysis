@@ -47,15 +47,15 @@ install.packages(c("data.table", "ggplot2", "patchwork", "scales", "ragg", "tiff
 
 For `full` mode, install GEMMA 0.98.5 and a C++17 toolchain. On Windows, use WSL for GEMMA and the matching Rtools version for R. Set `GEMMA_PATH` if GEMMA is outside PATH. For WSL, use a Linux executable path and set `GEMMA_WSL_DISTRO` if necessary.
 
-Install [mixFunMap](https://github.com/BIMSA-TSTA/mixFunMap) and the additional packages in a fresh R session. The scripts require mixFunMap `0.1.0.9005.5` for new fits.
+Install [mixFunMap 0.1.1](https://github.com/BIMSA-TSTA/mixFunMap/tree/v0.1.1) and the additional packages in a fresh R session.
 
 ```r
 install.packages(c("remotes", "GMMAT", "processx", "ggrepel"))
-remotes::install_github("BIMSA-TSTA/mixFunMap", upgrade = "never")
-stopifnot(as.character(packageVersion("mixFunMap")) == "0.1.0.9005.5")
+remotes::install_github("BIMSA-TSTA/mixFunMap", ref = "v0.1.1", upgrade = "never")
+stopifnot(as.character(packageVersion("mixFunMap")) == "0.1.1")
 ```
 
-If you already installed the required version from a [local checkout](https://github.com/BIMSA-TSTA/mixFunMap#installation), skip the `install_github()` call.
+If you already installed this version from a [local checkout](https://github.com/BIMSA-TSTA/mixFunMap/tree/v0.1.1#installation), skip the `install_github()` call.
 
 ## Data sources
 
