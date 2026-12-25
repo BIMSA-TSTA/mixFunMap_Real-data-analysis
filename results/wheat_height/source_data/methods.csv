@@ -1,0 +1,7 @@
+"method","label","source","lambda","n_qq","n_mapped","sig","suggestive_only","peak","min_p"
+"mix","mixFunMap","paper_mix_p",0.989796807926403,18583,16503,3,12,"RAC875_rep_c105718_304",5.65364197417268e-06
+"fm","Functional Mapping","paper_fm_p",3.69100056329856,18583,16503,2685,594,"wsnp_Ex_c23795_33033150",2.27199575417143e-19
+"tp","Time-point GMMAT-minP","paper_minp_p",,18583,16503,0,1,"Excalibur_c85499_232",2.962916e-05
+"rr","RR-GWAS","rr_p",1.00094064107935,18583,16503,0,3,"Excalibur_c85499_232",2.00829900903184e-05
+"pg","Parameter GMMAT-minP","param_p",,18583,16503,0,0,"Excalibur_c85499_232",0.0001625838
+"mv","GEMMA mvLMM","gemma_em_p",0.92308640434641,18583,16503,1,4,"Ex_c19038_571",2.305385e-07

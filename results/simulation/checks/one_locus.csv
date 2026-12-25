@@ -1,0 +1,7 @@
+method,adjusted_power,recall
+gemma_mvlmm,0.465,0.465
+minp_gmmat,0.74,0.74
+mixfunmap,0.84,0.84
+ordinary_funmap,0.615,0.615
+parameter_gmmat_minp,0.6,0.6
+rr_gwas,0.75,0.75

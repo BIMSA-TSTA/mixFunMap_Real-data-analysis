@@ -1,0 +1,7 @@
+"method","label","source","lambda_df","lambda","lambda_n","n_qq","n_mapped","sig","suggestive_only","mapped_sig","mapped_suggestive_only","peak","min_p"
+"mix","mixFunMap","paper_mix_p",5,0.906988927286897,18583,18583,16503,12,21,12,20,"RFL_Contig2772_1693",6.15369864633075e-08
+"fm","Functional Mapping","paper_fm_p",5,1.24957080620094,17885,18583,16503,345,149,308,134,"GENE-0410_71",6.10039175811839e-14
+"tp","Time-point GMMAT-minP","paper_minp_p",,,,18583,16503,0,0,0,0,"GENE-0410_71",0.00013553709
+"rr","RR-GWAS","rr_p",3,0.948205811175168,18583,18583,16503,0,0,0,0,"GENE-0410_71",0.000123065646983731
+"pg","Parameter GMMAT-minP","param_p",,,,18583,16503,0,0,0,0,"Excalibur_c8486_471",0.0004661635
+"mv","GEMMA mvLMM","gemma_em_p",39,0.865215271899302,18583,18583,16503,0,0,0,0,"GENE-0491_632",0.003598655

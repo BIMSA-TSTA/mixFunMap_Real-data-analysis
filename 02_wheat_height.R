@@ -1,824 +1,948 @@
-#!/usr/bin/env Rscript
-
-# 02_wheat_height.R — FIP1 wheat FPWW012 plant-height GWAS (reproduction
-# script for the mixFunMap manuscript).
-#
-# Two parts:
-#   1. Analysis (mode = "full"): reruns the three-method genome-wide scan
-#      from the analysis-ready inputs in inputs/wheat_height/, following
-#      real_data_analysis/run_fip1_height_gwas.R.
-#   2. Figures (default): redraws every manuscript panel from the frozen
-#      outputs in results/ without refitting any model.
-#
-# Usage:
-#   Rscript 02_wheat_height.R            # figures only (fast; default)
-#   Rscript 02_wheat_height.R full [cores] [output_dir]
-#                                       # rerun the analysis, then figures
-#
-# Model specification (identical to the manuscript):
-#   * Mean curve: three-parameter logistic mu(t) = A / (1 + exp(-K (t - T0))).
-#   * mixFunMap: Q = PC1-PC5 (fixed) + VanRaden K (random), random effects on
-#     all three curve parameters (fix_tau3 = FALSE), 3-df P3D Wald joint
-#     test on (A, K, T0); markers that fail convergence are refitted with
-#     stricter iteration controls.
-#   * Functional Mapping: ordinary FunMap, genotypic 0/1/2 model with SAD(1)
-#     residual covariance, no Q/K (primary test: LRT).
-#   * GMMAT-minP: per-time-point Q+K GLMM score tests combined across the
-#     22 time points as min(1, 22 * min_t p_t).
-#
-# Thresholds: LD-aware M_eff = 3,270 (LD pruning r2 = 0.2) ->
-# Bonferroni 0.05/M_eff = 1.53e-5; suggestive 1/M = 5.38e-5 with
-# M = 18,583 (thresholds.rds, produced by the M_eff pruning step of the
-# original pipeline).
-#
-# Requirements:
-#   figures : R >= 4.4 with ggplot2, ggrepel, readxl
-#   full    : additionally the mixFunMap package (repository root
-#             ./mixFunMap, installed or on .libPaths) and GMMAT
+trait <- "wheat_height"
 
 options(stringsAsFactors = FALSE)
-
-.args <- commandArgs(trailingOnly = TRUE)
-mode <- if (length(.args) >= 1L) tolower(.args[[1L]]) else "figures"
-
-file_argument <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
-script_dir <- if (length(file_argument)) {
-  dirname(normalizePath(sub("^--file=", "", file_argument[[1L]]), winslash = "/", mustWork = TRUE))
-} else {
-  normalizePath(getwd(), winslash = "/", mustWork = TRUE)
+script_dir <- local({
+  files <- unlist(lapply(sys.frames(), function(f) f$ofile))
+  cli <- sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE))
+  path <- if (length(files)) tail(files, 1L) else cli
+  if (length(path)) dirname(normalizePath(path[1L], winslash = "/")) else getwd()
+})
+flags <- if (sys.nframe() == 0L) commandArgs(trailingOnly = TRUE) else character()
+mode <- "plot"
+if (length(flags) && !startsWith(flags[1], "--")) {
+  mode <- tolower(flags[1])
+  flags <- flags[-1]
+}
+if (!mode %in% c("plot", "check", "full") ||
+    any(!grepl("^--(rerun|cores=[1-9][0-9]*|out=.+)$", flags)) ||
+    ("--rerun" %in% flags && mode != "plot"))
+  stop("Use plot [--rerun] [--out=DIR], check, or full [--cores=N] [--out=DIR].")
+option_value <- function(key, default) {
+  prefix <- paste0("--", key, "=")
+  x <- flags[startsWith(flags, prefix)]
+  if (length(x) > 1L) stop("Duplicate option --", key)
+  if (length(x)) substring(x, nchar(prefix) + 1L) else default
+}
+cores <- as.integer(option_value("cores", 1L))
+inputs_dir <- file.path(script_dir, "inputs", trait)
+official_dir <- file.path(script_dir, "results", trait)
+is_official <- mode != "full" && !"--rerun" %in% flags
+results_dir <- if (is_official) official_dir else file.path(script_dir, "results", "rerun", trait)
+figure_dir <- option_value("out", file.path(results_dir, "redrawn"))
+if (mode != "check") {
+  if (mode == "plot" && !dir.exists(results_dir)) stop("Missing results in ", results_dir)
+  dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+  figure_dir <- normalizePath(figure_dir, winslash = "/", mustWork = TRUE)
+}
+if (mode == "full") {
+  methods_env <- new.env(parent = globalenv())
+  methods_env$.methods_only <- TRUE
+  source(file.path(script_dir, "01_simulation.R"), local = methods_env, encoding = "UTF-8")
+  methods_env$check_six_dependencies()
+  extra_scans <- methods_env$crop_scans
 }
 
-inputs_dir <- file.path(script_dir, "inputs", "wheat_height")
-results_dir <- file.path(script_dir, "results", "wheat_height")
-figure_dir <- file.path(script_dir, "figures")
-pheno_path <- file.path(results_dir, "phenotype_height_FPWW012_matrix.tsv.gz")
-thresholds_path <- file.path(results_dir, "thresholds.rds")
-annotation_path <- file.path(
-  script_dir, "results", "annotation",
-  "Table_S_GWAS_significant_loci_annotation_v2.xlsx"
-)
+dat <- file.path(results_dir, "source_data")
+scans <- file.path(results_dir, "scans")
+chromosomes <- paste0("chr", rep(1:7, each = 3), c("A", "B", "D"))
+years <- 2016:2018
+tmk <- paste0("RAC875_rep_c105718_", c(304, 585, 672))
+tmk_labels <- c("TMK1 (4B)", "TMK1 (4D)", "TMK1 (4B)")
+focal <- c(tmk[1:2], "Kukri_c31546_66", "wsnp_Ex_c7168_12311649")
+loci <- c(tmk_labels[1:2], "SPS1", "bHLH089")
+significant <- 0.05 / 3270
+suggestive <- 1 / 18583
 
-# ---------------------------------------------------------------------------
-# Part 1: analysis (only runs in mode = "full")
-# ---------------------------------------------------------------------------
+write_gz <- function(x, path) {
+  con <- gzfile(path, "wt")
+  on.exit(close(con))
+  write.table(x, con, sep = "\t", quote = FALSE, row.names = FALSE, na = "")
+}
 
-run_analysis <- function(output_dir = file.path(results_dir, "rerun"),
-                         cores = max(1L, parallel::detectCores(logical = FALSE))) {
-  if (!requireNamespace("mixFunMap", quietly = TRUE)) {
-    stop("The mixFunMap package is required for the analysis mode.", call. = FALSE)
+write_src <- function(x, file) write.csv(x, file.path(dat, file), row.names = FALSE, na = "")
+read_src <- function(file) read.csv(file.path(dat, file), check.names = FALSE)
+
+read_panels <- function() {
+  baseline <- readRDS(file.path(inputs_dir, "analysis_inputs_FPWW012_height.rds"))
+  hard <- readRDS(file.path(inputs_dir, "analysis_inputs_FPWW012_height_ordinary3class_v2.rds"))
+  stopifnot(identical(baseline$pheno, hard$pheno), identical(baseline$index, hard$index),
+            identical(dimnames(baseline$geno), dimnames(hard$geno_hardcall)),
+            all(hard$geno_hardcall %in% c(0:2, NA)))
+  baseline$hardcall <- hard$geno_hardcall
+  baseline$dates <- as.Date("2016-04-11") + baseline$index
+  validation <- readRDS(file.path(inputs_dir, "panel_303.rds"))
+  panels <- list("2016" = baseline)
+  for (year in 2017:2018) {
+    p <- validation
+    x <- read.csv(file.path(inputs_dir, paste0(year, "_height_full_panel.csv")), check.names = FALSE)
+    p$dates <- as.Date(x$date)
+    p$index <- as.numeric(p$dates - p$dates[1])
+    p$pheno <- as.matrix(x[, -1, drop = FALSE])
+    rownames(p$pheno) <- p$index
+    panels[[as.character(year)]] <- p
   }
-  if (!requireNamespace("GMMAT", quietly = TRUE)) {
-    stop("GMMAT is required for the minP scan.", call. = FALSE)
+  for (i in seq_along(panels)) {
+    p <- panels[[i]]
+    ids <- colnames(p$pheno)
+    mm <- p$marker_map
+    mm$chrom[mm$chrom == ""] <- NA_character_
+    p$map <- data.frame(marker = mm$marker_id, chr = mm$chrom, pos = mm$start,
+                        mapped = is.finite(mm$start) & !is.na(mm$chrom))
+    stopifnot(nrow(p$geno) == c(18583, 18557, 18557)[i], !anyDuplicated(ids),
+              length(ids) == c(307, 303, 303)[i], nrow(p$pheno) == c(22, 18, 29)[i],
+              length(p$index) == nrow(p$pheno), all(diff(p$index) > 0),
+              identical(ids, colnames(p$geno)), identical(ids, rownames(p$Q)),
+              identical(ids, rownames(p$K)), identical(ids, colnames(p$K)),
+              all(is.finite(p$geno)), all(is.finite(p$pheno)), all(p$pheno >= 0),
+              ncol(p$Q) == 5L, isSymmetric(p$K), all(is.finite(p$Q)),
+              identical(rownames(p$geno), p$map$marker), !anyDuplicated(p$map$marker),
+              all(c(focal, tmk) %in% p$map$marker))
+    panels[[i]] <- p
   }
-  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  j <- match(validation$marker_map$marker_id, baseline$marker_map$marker_id)
+  shared <- !is.na(j)
+  stopifnot(sum(shared) == 18554L, all(colnames(validation$geno) %in% colnames(baseline$geno)))
+  for (allele in c("allele_1", "allele_2"))
+    stopifnot(all(validation$marker_map[[allele]][shared] == baseline$marker_map[[allele]][j[shared]]))
+  panels
+}
 
-  # Analysis-ready inputs frozen by the data-curation step (raw GABI 90K
-  # delivery -> QC -> dosage/hard-call matrices, PC1-PC5, VanRaden K):
-  # pheno 22 x 307, geno 18,583 x 307 (mean-imputed dosages),
-  # geno_hardcall 18,583 x 307 (0/1/2 with NA), Q 307 x 5, K 307 x 307.
-  inputs <- readRDS(file.path(inputs_dir, "analysis_inputs_FPWW012_height.rds"))
-  pheno <- as.matrix(inputs$pheno)
-  index <- as.numeric(inputs$index)
-  geno <- as.matrix(inputs$geno)
-  Q <- as.matrix(inputs$Q)
-  K <- as.matrix(inputs$K)
-  marker_map <- as.data.frame(inputs$marker_map, stringsAsFactors = FALSE)
-  map <- marker_map[, c("marker", "chr", "pos")]
-  ordinary_inputs <- readRDS(file.path(
-    inputs_dir, "analysis_inputs_FPWW012_height_ordinary3class_v2.rds"
-  ))
-  geno_hardcall <- as.matrix(ordinary_inputs$geno_hardcall)
-  # Use the same LD-aware threshold as the manuscript figures.
-  thresholds <- readRDS(thresholds_path)
-  primary_threshold <- thresholds$thresholds[[paste0("meff_r2_", thresholds$primary_r2)]]
-  genomewide_alpha <- primary_threshold$threshold
-
-  ## 1. mixFunMap: logistic Q + K null, then a 3-df P3D Wald scan ----------
+fit_height <- function(p, year) {
   fit <- mixFunMap::fit_mixfunmap(
-    pheno = pheno, index = index, Q = Q, K = K,
-    mean = mixFunMap::mean_logistic(), engine = "auto", fix_tau3 = FALSE,
-    max_outer = 60L, max_reml_optim = 150L, tol_theta = 0.01,
-    reml_every = 1L, verbose = FALSE
+    pheno = p$pheno, index = p$index, Q = p$Q, K = p$K, mean = mixFunMap::mean_logistic(),
+    residual = "sad1", engine = "auto", fix_tau3 = FALSE,
+    max_outer = 60L, max_reml_optim = 150L, tol_theta = .01, reml_every = 1L
   )
-  if (!isTRUE(fit$usable)) stop("mixFunMap null model is not usable.", call. = FALSE)
-  scan1 <- mixFunMap::scan_mixfunmap(
-    fit, geno = geno, test = "wald", cores = cores,
-    max_outer_snp = 12L, tol_theta = 0.025
-  )
-  beta <- as.matrix(scan1$beta)
-  retry <- !is.finite(beta[, "pval"]) | beta[, "pval"] <= 0 |
-    beta[, "pval"] > 1 | beta[, "converged"] <= 0 | beta[, "outer_converged"] <= 0
+  if (!isTRUE(fit$usable)) stop("Unusable null model for ", year)
+  saveRDS(fit, file.path(scans, paste0(year, "_null.rds")))
+  b <- as.matrix(mixFunMap::scan_mixfunmap(
+    fit, geno = p$geno, test = "wald", cores = cores, max_outer_snp = 12L, tol_theta = .025
+  )$beta)
+  valid <- function(x) is.finite(x[, "pval"]) & x[, "pval"] > 0 & x[, "pval"] <= 1 &
+    x[, "converged"] > 0 & x[, "outer_converged"] > 0
+  stopifnot(identical(rownames(b), p$map$marker))
+  retry <- !valid(b) | is.na(valid(b))
   if (any(retry)) {
-    scan2 <- mixFunMap::scan_mixfunmap(
-      fit, geno = geno[retry, , drop = FALSE], test = "wald", cores = cores,
-      max_outer_snp = 40L, tol_theta = 0.01
-    )
-    beta[match(rownames(second_beta <- as.matrix(scan2$beta)), rownames(beta)),
-         colnames(second_beta)] <- second_beta
+    repaired <- as.matrix(mixFunMap::scan_mixfunmap(
+      fit, geno = p$geno[retry, , drop = FALSE], test = "wald", cores = cores,
+      max_outer_snp = 40L, tol_theta = .01
+    )$beta)
+    stopifnot(identical(rownames(repaired), rownames(b)[retry]))
+    b[retry, colnames(repaired)] <- repaired
   }
-  table_mixfunmap <- data.frame(
-    marker_map[, c("marker", "chr", "pos", "mapped")],
-    stat = as.numeric(beta[marker_map$marker, "wald3df"]),
-    df = 3L,
-    pval = as.numeric(beta[marker_map$marker, "pval"]),
-    converged = as.numeric(beta[marker_map$marker, "converged"]) > 0,
-    outer_converged = as.numeric(beta[marker_map$marker, "outer_converged"]) > 0,
-    method = "mixfunmap",
-    stringsAsFactors = FALSE
-  )
+  scan <- data.frame(p$map, stat = b[, "wald3df"], df = 3L, pval = b[, "pval"],
+                     converged = b[, "converged"] > 0, outer_converged = b[, "outer_converged"] > 0,
+                     retried = retry, b[, c("betaA", "betaK", "betaT0")], valid = valid(b))
+  write_gz(scan, file.path(scans, paste0(year, "_scan.tsv.gz")))
+  if (!isTRUE(all(scan$valid))) stop("Inspect the ", year, " scan for failed markers.")
 
-  ## 2. Functional Mapping: logistic + SAD(1), genotypic 0/1/2, no Q/K -----
-  null_ofm <- mixFunMap::fit_ordinary_funmap(pheno, index, maxit = 300L,
-                                             reltol = 1e-8)
-  table_funmap <- mixFunMap::scan_ordinary_funmap(
-    pheno = pheno, geno = geno_hardcall, index = index, marker_map = map,
-    null_fit = null_ofm, genetic_model = "genotypic", genotype_levels = 0:2,
+  g <- p$geno[focal, , drop = FALSE]
+  if (year == 2016L) hc <- p$hardcall[focal, , drop = FALSE] else {
+    hc <- g
+    hc[!(hc %in% 0:2)] <- NA_real_
+  }
+  cv <- mixFunMap::estimate_genotype_curves(
+    list(fit_null = fit, beta = b, optimization = "auto"),
+    geno = g, snp = focal, hardcall = hc, background = "refit",
+    max_outer_snp = 40L, tol_theta = .01
+  )
+  effect <- mixFunMap::estimate_genetic_sd(cv, method = "conditional", weights = "observed")
+  if (year == 2016L)
+    saveRDS(list(markers = focal, genotype_curves = cv, genetic_sd = effect),
+            file.path(scans, "fip1_top4_interpretability.rds"))
+  list(scan = scan, curves = cv$curves, effects = effect$curve)
+}
+
+fm_block <- function(block, pheno, index, null_fit) {
+  mixFunMap::scan_ordinary_funmap(
+    pheno = pheno, geno = block$geno, index = index, marker_map = block$map,
+    null_fit = null_fit, genetic_model = "genotypic", genotype_levels = 0:2,
     missing_genotype = "omit", sparse_group = "omit", min_group_n = 5L,
     maxit = 300L, reltol = 1e-8
   )
-  table_funmap <- as.data.frame(table_funmap, stringsAsFactors = FALSE)
-  table_funmap$mapped <- marker_map$mapped[match(table_funmap$marker,
-                                                 marker_map$marker)]
-  table_funmap$outer_converged <- NA
-  table_funmap$method <- "ordinary_funmap"
+}
 
-  ## 3. GMMAT-minP: 22 per-time-point Q + K score tests --------------------
-  table_minp <- mixFunMap::scan_minp_gmmat(
-    pheno = pheno, geno = geno, index = index, Q = Q, K = K,
-    marker_map = map, correction = "bonferroni", maxiter = 200L, tol = 1e-5,
-    primary_optimizer = "AI", fallback_optimizer = "Brent",
+run_fm <- function(p) {
+  null_fit <- mixFunMap::fit_ordinary_funmap(p$pheno, p$index, maxit = 300L, reltol = 1e-8)
+  rows <- seq_len(nrow(p$hardcall))
+  blocks <- lapply(split(rows, ceiling(rows / 128)), function(i) {
+    list(geno = p$hardcall[i, , drop = FALSE], map = p$map[i, c("marker", "chr", "pos")])
+  })
+  if (cores > 1L) {
+    cl <- parallel::makeCluster(min(cores, length(blocks)))
+    on.exit(parallel::stopCluster(cl))
+    parallel::clusterCall(cl, function(paths) { .libPaths(paths); TRUE }, .libPaths())
+    tab <- parallel::parLapplyLB(cl, blocks, fm_block, pheno = p$pheno, index = p$index,
+                                null_fit = null_fit, chunk.size = 1L)
+  } else tab <- lapply(blocks, fm_block, pheno = p$pheno, index = p$index, null_fit = null_fit)
+  fm <- do.call(rbind, tab)
+  write_gz(fm, file.path(scans, "ordinary_funmap_results.tsv.gz"))
+  stopifnot(identical(fm$marker, p$map$marker), all(fm$converged))
+  fm
+}
+
+run_tp <- function(p) {
+  tp <- mixFunMap::scan_minp_gmmat(
+    pheno = p$pheno, geno = p$geno, index = p$index, Q = p$Q, K = p$K,
+    marker_map = p$map[, c("marker", "chr", "pos")], correction = "bonferroni",
+    maxiter = 200L, tol = 1e-5, primary_optimizer = "AI", fallback_optimizer = "Brent",
     verbose = FALSE, ncores = cores
   )
-  table_minp <- as.data.frame(table_minp, stringsAsFactors = FALSE)
-  table_minp$mapped <- marker_map$mapped[match(table_minp$marker,
-                                               marker_map$marker)]
-  table_minp$converged <- NA
-  table_minp$outer_converged <- NA
-  table_minp$method <- "minp"
+  write_gz(tp, file.path(scans, "minp_results.tsv.gz"))
+  stopifnot(identical(tp$marker, p$map$marker), all(tp$n_index_valid == 22L))
+  tp
+}
 
-  ## Shared output tables ---------------------------------------------------
-  keep_cols <- c("marker", "chr", "pos", "mapped", "pval", "converged",
-                 "outer_converged", "method")
-  combined <- rbind(table_mixfunmap[, keep_cols],
-                    table_funmap[, keep_cols],
-                    table_minp[, keep_cols])
-  combined$valid <- is.finite(combined$pval) & combined$pval > 0 &
-    combined$pval <= 1 & (is.na(combined$converged) | combined$converged) &
-    (combined$method != "mixfunmap" |
-       (!is.na(combined$outer_converged) & combined$outer_converged))
-
-  lambda_gc <- function(pval, df) {
-    ok <- is.finite(pval) & pval > 0 & pval <= 1 & is.finite(df)
-    if (!any(ok)) return(NA_real_)
-    stats::median(stats::qchisq(1 - pval[ok], df = df[ok])) /
-      stats::qchisq(0.5, df = df[ok][1L])
-  }
-  summary_table <- do.call(rbind, lapply(
-    list(table_mixfunmap, table_funmap, table_minp),
-    function(x) {
-      valid <- combined$valid[combined$method == x$method[1L]]
-      p <- x$pval[valid]
-      top <- if (length(p)) which(valid)[which.min(p)] else NA_integer_
-      data.frame(
-        method = x$method[1L], n_markers_requested = nrow(x),
-        n_valid = sum(valid), valid_fraction = mean(valid),
-        lambda_gc = lambda_gc(x$pval[valid], x$df[valid]),
-        top_marker = x$marker[top], top_chr = x$chr[top],
-        top_pos = x$pos[top], top_p = x$pval[top],
-        n_genomewide_significant = sum(valid & x$pval < genomewide_alpha),
-        genomewide_alpha = genomewide_alpha,
-        stringsAsFactors = FALSE
-      )
+prune_chr <- function(z, cutoff, win = 50L, step = 5L) {
+  m <- ncol(z)
+  keep <- rep(TRUE, m)
+  for (start in seq.int(1L, max(1L, m - 1L), by = step)) {
+    idx <- start:min(m, start + win - 1L)
+    idx <- idx[keep[idx]]
+    if (length(idx) < 2L) next
+    corr <- crossprod(z[, idx, drop = FALSE]) / (nrow(z) - 1L)
+    for (a in seq_len(length(idx) - 1L)) {
+      if (!keep[idx[a]]) next
+      b <- (a + 1L):length(idx)
+      drop <- b[keep[idx[b]] & corr[a, b]^2 > cutoff]
+      keep[idx[drop]] <- FALSE
     }
-  ))
-
-  con <- gzfile(file.path(output_dir, "three_method_results.tsv.gz"), "wt")
-  utils::write.table(combined, con, sep = "\t", quote = FALSE,
-                     row.names = FALSE, na = "NA")
-  close(con)
-  utils::write.table(summary_table, file.path(output_dir, "method_summary.tsv"),
-                     sep = "\t", quote = FALSE, row.names = FALSE, na = "NA")
-  saveRDS(fit, file.path(output_dir, "mixfunmap_null_fit.rds"),
-          compress = "xz", version = 3)
-  message("Analysis tables written to: ", output_dir)
-  invisible(output_dir)
-}
-
-if (identical(mode, "full")) {
-  cores <- if (length(.args) >= 2L) as.integer(.args[[2L]]) else
-    max(1L, parallel::detectCores(logical = FALSE))
-  out <- if (length(.args) >= 3L) .args[[3L]] else
-    file.path(results_dir, "rerun")
-  run_analysis(output_dir = out, cores = cores)
-  # Redraw the figures below from the fresh run instead of the frozen one.
-  results_dir <- out
-}
-
-for (pkg in c("ggplot2", "ggrepel", "readxl")) {
-  if (!requireNamespace(pkg, quietly = TRUE)) {
-    stop(pkg, " is required for the FIP1 height figures.", call. = FALSE)
   }
-}
-for (path in c(pheno_path, thresholds_path, annotation_path,
-               file.path(results_dir, "three_method_results.tsv.gz"),
-               file.path(results_dir, "method_summary.tsv"))) {
-  if (!file.exists(path)) stop("Required input not found: ", path, call. = FALSE)
+  sum(keep)
 }
 
-# ---------------------------------------------------------------------------
-# Shared style (consistent with the simulation figures)
-# ---------------------------------------------------------------------------
-
-method_colors <- c(mixfunmap = "#0072B2", ordinary_funmap = "#D55E00", minp = "#009E73")
-method_shapes <- c(mixfunmap = 16, ordinary_funmap = 17, minp = 15)
-method_linetypes <- c(mixfunmap = "solid", ordinary_funmap = "dashed", minp = "dotdash")
-
-panel_theme <- function() {
-  ggplot2::theme_bw(base_size = 9) +
-    ggplot2::theme(
-      panel.grid.minor = ggplot2::element_blank(),
-      panel.grid.major = ggplot2::element_line(linewidth = 0.25, color = "#E5E7EB"),
-      strip.text = ggplot2::element_blank(),
-      strip.background = ggplot2::element_blank(),
-      axis.text = ggplot2::element_text(size = 11, colour = "black"),
-      legend.position = "bottom",
-      legend.title = ggplot2::element_blank()
-    )
-}
-
-save_panel <- function(plot, stem, width, height) {
-  dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
-  ggplot2::ggsave(file.path(figure_dir, paste0(stem, ".pdf")), plot,
-                  width = width, height = height, units = "in",
-                  device = grDevices::cairo_pdf)
-  ggplot2::ggsave(file.path(figure_dir, paste0(stem, ".tiff")), plot,
-                  width = width, height = height, units = "in", dpi = 600,
-                  compression = "lzw")
-}
-
-read_tsv <- function(path) {
-  utils::read.delim(path, check.names = FALSE, stringsAsFactors = FALSE,
-                    quote = "", comment.char = "")
-}
-
-# ---------------------------------------------------------------------------
-# Inputs
-# ---------------------------------------------------------------------------
-
-scan <- read_tsv(file.path(results_dir, "three_method_results.tsv.gz"))
-method_summary <- read_tsv(file.path(results_dir, "method_summary.tsv"))
-thr <- readRDS(thresholds_path)
-pheno_tab <- read_tsv(pheno_path)
-
-lambdas <- stats::setNames(method_summary$lambda_gc,
-                           method_summary$method)
-
-M <- thr$M
-primary <- thr$thresholds[[paste0("meff_r2_", thr$primary_r2)]]
-threshold_lines <- data.frame(
-  name = factor(
-    c(sprintf("Bonferroni (0.05/M_eff = 0.05/%d)", primary$M_eff),
-      sprintf("Suggestive (1/M = 1/%d)", M)),
-    levels = c(sprintf("Bonferroni (0.05/M_eff = 0.05/%d)", primary$M_eff),
-               sprintf("Suggestive (1/M = 1/%d)", M))
-  ),
-  y = -log10(c(primary$threshold, thr$thresholds$suggestive$threshold))
-)
-threshold_colors <- stats::setNames(c("#D62728", "#7F7F7F"), levels(threshold_lines$name))
-
-# Significant-locus annotation from the manuscript xlsx (Table S1 Wheat).
-annotation <- as.data.frame(
-  readxl::read_xlsx(annotation_path, sheet = "Table S1 Wheat", skip = 4),
-  stringsAsFactors = FALSE
-)
-names(annotation) <- trimws(names(annotation))
-annotation <- annotation[!is.na(annotation$Method) & nzchar(annotation$Method), ]
-annotation <- annotation[annotation$Chr != "unmapped", , drop = FALSE]
-annotation$`Position (bp)` <- as.numeric(annotation$`Position (bp)`)
-annotation$`P value` <- as.numeric(annotation$`P value`)
-
-# Short functional labels for annotated genes; genes whose annotation is
-# "Uncharacterized protein" fall back to the gene ID. When the same short
-# name maps to more than one locus (homoeologs such as TMK1 on 4B/4D),
-# the chromosome is appended to distinguish the loci.
-gene_short_names <- c(
-  TraesCS4B02G049800 = "TMK1",
-  TraesCS4D02G050200 = "TMK1",
-  TraesCS3A02G425500 = "SPS1",
-  TraesCS3A02G426200 = "HAC1",
-  TraesCS3A02G424900 = "CPR5",
-  TraesCS3A02G440200 = "MFAP1",
-  TraesCS3A02G440000 = "RHC1A",
-  TraesCS5A02G279200 = "bHLH089",
-  TraesCS1A02G428100 = "APT1"
-)
-
-# One label per gene: anchor at the marker with the smallest p value and
-# label with the short functional name (chromosome-suffixed if shared).
-collapse_by_gene <- function(df) {
-  df <- df[order(df$`P value`), , drop = FALSE]
-  df <- df[!duplicated(df$Gene), , drop = FALSE]
-  df$label <- ifelse(df$Gene %in% names(gene_short_names),
-                     unname(gene_short_names[df$Gene]), df$Gene)
-  shared <- df$label %in% df$label[duplicated(df$label)]
-  df$label[shared] <- paste0(df$label[shared], " (",
-                             sub("chr", "", df$Chr[shared]), ")")
-  df
-}
-
-# ---------------------------------------------------------------------------
-# Panel a: plant-height dynamics of all samples
-# ---------------------------------------------------------------------------
-
-make_panel_a <- function() {
-  days <- as.numeric(pheno_tab$day)
-  height <- as.matrix(pheno_tab[, -(1:2), drop = FALSE])
-  storage.mode(height) <- "double"
-
-  curve_df <- data.frame(
-    day = rep(days, ncol(height)),
-    height = as.vector(height),
-    sample = rep(seq_len(ncol(height)), each = nrow(height))
-  )
-  mean_df <- data.frame(day = days, height = rowMeans(height, na.rm = TRUE))
-
-  ggplot2::ggplot() +
-    ggplot2::geom_line(
-      data = curve_df,
-      ggplot2::aes(x = .data$day, y = .data$height, group = .data$sample),
-      linewidth = 0.25, alpha = 0.25, color = "#9CA3AF"
-    ) +
-    ggplot2::geom_line(
-      data = mean_df, ggplot2::aes(x = .data$day, y = .data$height),
-      linewidth = 0.8, color = "#0072B2"
-    ) +
-    ggplot2::labs(x = NULL, y = NULL) +
-    panel_theme()
-}
-
-# ---------------------------------------------------------------------------
-# Panel b: three-method QQ plot (Functional Mapping and GMMAT-minP first,
-# mixFunMap on top; lambda annotated for Functional Mapping and mixFunMap)
-# ---------------------------------------------------------------------------
-
-make_panel_b <- function() {
-  method_levels <- c("mixfunmap", "ordinary_funmap", "minp")
-  method_labels <- c(
-    mixfunmap = sprintf("mixFunMap (\u03bb = %.3f)", lambdas[["mixfunmap"]]),
-    ordinary_funmap = sprintf("Functional Mapping (\u03bb = %.2f)",
-                              lambdas[["ordinary_funmap"]]),
-    minp = "GMMAT-minP (index-adjusted p)"
-  )
-  qq_df <- do.call(rbind, lapply(method_levels, function(meth) {
-    p <- sort(scan$pval[scan$method == meth & is.finite(scan$pval) & scan$pval > 0])
-    n <- length(p)
-    data.frame(method = meth,
-               expected = -log10((seq_len(n) - 0.5) / n),
-               observed = -log10(pmax(p, 1e-300)))
-  }))
-  qq_df$method <- factor(qq_df$method, levels = method_levels,
-                         labels = method_labels[method_levels])
-  # Draw order: Functional Mapping (2), GMMAT-minP (3), mixFunMap (1) last.
-  qq_df <- qq_df[order(match(as.integer(qq_df$method), c(2L, 3L, 1L))), ]
-  qq_colors <- stats::setNames(unname(method_colors[method_levels]),
-                               method_labels[method_levels])
-
-  ggplot2::ggplot(qq_df, ggplot2::aes(.data$expected, .data$observed,
-                                      color = .data$method)) +
-    ggplot2::geom_abline(slope = 1, intercept = 0, linetype = "dashed",
-                         color = "#333333", linewidth = 0.4) +
-    ggplot2::geom_point(size = 0.6, alpha = 0.5) +
-    ggplot2::scale_color_manual(values = qq_colors) +
-    ggplot2::labs(x = NULL, y = NULL) +
-    panel_theme() +
-    ggplot2::theme(
-      legend.position = c(0.02, 0.98),
-      legend.justification = c(0, 1),
-      legend.background = ggplot2::element_blank(),
-      legend.text = ggplot2::element_text(size = 8)
-    ) +
-    ggplot2::guides(color = ggplot2::guide_legend(override.aes = list(size = 1.6, alpha = 1)))
-}
-
-# ---------------------------------------------------------------------------
-# Panels c-e: per-method Manhattan plots
-# ---------------------------------------------------------------------------
-
-chroms21 <- paste0("chr", rep(1:7, each = 3), rep(c("A", "B", "D"), 7))
-
-manhattan_panel <- function(method_key, annotation_df = NULL) {
-  mapped <- scan[scan$method == method_key & scan$mapped & scan$chr %in% chroms21,
-                 , drop = FALSE]
-  mapped$neglog10p <- -log10(pmax(mapped$pval, 1e-300))
-  chr_max <- tapply(mapped$pos, mapped$chr, max)[chroms21]
-  offsets <- c(0, cumsum(as.numeric(chr_max))[-length(chr_max)])
-  names(offsets) <- chroms21
-  mapped$x <- offsets[mapped$chr] + mapped$pos
-  # Color by subgenome (A / B / D): adjacent chromosomes always differ.
-  subgenome_colors <- c(A = "#1F78B4", B = "#FF7F00", D = "#6A3D9A")
-  mapped$pt_color <- unname(subgenome_colors[sub("^chr\\d+", "", mapped$chr)])
-  ticks <- offsets + as.numeric(chr_max) / 2
-
-  p <- ggplot2::ggplot(mapped, ggplot2::aes(.data$x, .data$neglog10p)) +
-    ggplot2::geom_point(color = mapped$pt_color, size = 0.5, na.rm = TRUE) +
-    ggplot2::geom_hline(
-      data = threshold_lines,
-      ggplot2::aes(yintercept = .data$y, color = .data$name),
-      linetype = "dashed", linewidth = 0.5
-    ) +
-    ggplot2::scale_color_manual(values = threshold_colors) +
-    ggplot2::scale_x_continuous(breaks = ticks, labels = sub("chr", "", chroms21),
-                                expand = c(0.005, 0)) +
-    ggplot2::labs(x = NULL, y = NULL) +
-    panel_theme() +
-    ggplot2::theme(
-      axis.text.x = ggplot2::element_text(size = 7, colour = "black"),
-      legend.position = "top",
-      legend.text = ggplot2::element_text(size = 8)
-    )
-
-  if (!is.null(annotation_df) && nrow(annotation_df)) {
-    ann <- annotation_df
-    ann$x <- offsets[ann$Chr] + ann$`Position (bp)`
-    hit <- match(ann$Marker, mapped$marker)
-    ann$y <- ifelse(is.na(hit), -log10(ann$`P value`), mapped$neglog10p[hit])
-    p <- p +
-      ggplot2::geom_point(
-        data = ann, ggplot2::aes(.data$x, .data$y),
-        color = "#D62728", size = 1.2
-      ) +
-      ggrepel::geom_text_repel(
-        data = ann, ggplot2::aes(.data$x, .data$y, label = .data$label),
-        size = 2.8, color = "#111111", max.overlaps = Inf,
-        min.segment.length = 0, segment.size = 0.25, segment.color = "#6B7280",
-        box.padding = 0.35, point.padding = 0.2, seed = 42
-      )
-    p <- p + ggplot2::coord_cartesian(
-      ylim = c(0, max(mapped$neglog10p, ann$y, na.rm = TRUE) * 1.35),
-      clip = "off"
-    )
+height_thresholds <- function(p) {
+  grid <- c(.2, .5, .8)
+  M <- nrow(p$geno)
+  counts <- vapply(chromosomes, function(chr) {
+    ii <- which(p$map$chr == chr)
+    ii <- ii[order(p$map$pos[ii])]
+    z <- scale(t(p$geno[ii, , drop = FALSE]))
+    vapply(grid, function(x) prune_chr(z, x), integer(1))
+  }, integer(length(grid)))
+  effective <- as.integer(rowSums(counts))
+  stopifnot(.05 / effective[1] == significant, 1 / M == suggestive)
+  rec <- function(label, n, alpha) list(label = label, M_eff = n, threshold = alpha / n)
+  thresholds <- list(bonferroni = rec(sprintf("Bonferroni (0.05/%d)", M), M, .05),
+                     suggestive = rec(sprintf("Suggestive (1/%d)", M), M, 1))
+  for (i in seq_along(grid)) {
+    value <- format(grid[i], decimal.mark = ".")
+    label <- sprintf("M_eff LD-prune r2=%s (0.05/%d)", value, effective[i])
+    thresholds[[paste0("meff_r2_", value)]] <- rec(label, effective[i], .05)
   }
-  p
+  list(M = M, primary_r2 = .2, r2_grid = grid, thresholds = thresholds)
 }
 
-# ---------------------------------------------------------------------------
-# Build and save (widths: a + b == c == d == e)
-# ---------------------------------------------------------------------------
-
-stem <- "Figure2_fip1_height"
-
-panel_a <- make_panel_a()
-panel_b <- make_panel_b()
-panel_c <- manhattan_panel(
-  "mixfunmap",
-  collapse_by_gene(annotation[annotation$Method == "mixFunMap", , drop = FALSE])
-)
-panel_d <- manhattan_panel(
-  "minp",
-  collapse_by_gene(annotation[annotation$Method == "minP", , drop = FALSE])
-)
-panel_e <- manhattan_panel("ordinary_funmap")
-
-save_panel(panel_a, paste0(stem, "_a_phenotype_dynamics"), 3.6, 2.4)
-save_panel(panel_b, paste0(stem, "_b_qq"), 3.6, 2.4)
-save_panel(panel_c, paste0(stem, "_c_manhattan_mixfunmap"), 7.2, 3.4)
-save_panel(panel_d, paste0(stem, "_d_manhattan_minp"), 7.2, 3.4)
-save_panel(panel_e, paste0(stem, "_e_manhattan_functional_mapping"), 7.2, 3.4)
-
-cat("FIP1 height figures written to: ",
-    normalizePath(figure_dir, winslash = "/", mustWork = TRUE), "\n", sep = "")
-
-# ---------------------------------------------------------------------------
-# Added interpretability panels: four manuscript-chosen mixFunMap loci
-# (plot-only; reads the frozen estimate_genotype_curves() output)
-# ---------------------------------------------------------------------------
-
-# Manuscript-chosen interpretability loci (not simply the four smallest
-# p values): the TMK1 homoeolog pair on 4B/4D, the negative-T0 SPS1 peak
-# on 3A, and the large positive-T0 bHLH089 peak on 5A.
-top4_markers_interpretability <- c(
-  "RAC875_rep_c105718_304",   # TMK1, chr4B 38.3 Mb
-  "RAC875_rep_c105718_585",   # TMK1 homoeolog, chr4D 26.0 Mb
-  "Kukri_c31546_66",          # SPS1, chr3A 667.8 Mb
-  "wsnp_Ex_c7168_12311649"    # bHLH089, chr5A 488.3 Mb
-)
-top4_marker_labels <- c(
-  RAC875_rep_c105718_304 = "TMK1 (4B)",
-  RAC875_rep_c105718_585 = "TMK1 (4D)",
-  Kukri_c31546_66 = "SPS1 (3A)",
-  wsnp_Ex_c7168_12311649 = "bHLH089 (5A)"
-)
-
-interpretability_path <- file.path(
-  script_dir, "results", "wheat_height", "fip1_top4_interpretability.rds"
-)
-# Frozen output of mixFunMap::estimate_genotype_curves(..., background =
-# "refit") + estimate_genetic_sd(method = "conditional") for the four loci
-# (produced by the original pipeline; refitting takes several minutes).
-top4_frozen <- readRDS(interpretability_path)
-top4_curves_interpretability <- top4_frozen$genotype_curves
-top4_gsd_interpretability <- top4_frozen$genetic_sd
-stopifnot(all(top4_markers_interpretability %in%
-                top4_curves_interpretability$curves$marker))
-
-curve_plot_data <- top4_curves_interpretability$curves
-curve_plot_data$marker_label <- factor(
-  top4_marker_labels[curve_plot_data$marker],
-  levels = unname(top4_marker_labels[top4_markers_interpretability])
-)
-curve_plot_data$genotype_label <- factor(
-  paste0("g=", curve_plot_data$genotype),
-  levels = paste0("g=", sort(unique(curve_plot_data$genotype)))
-)
-# Base-genotype labels per marker, decoded from the GABI 90K marker metadata
-# (FIP1_308_final_dataset_direct_GABI/FIP1_308_SNP_marker_info_from_GABI90K.csv;
-# dosage 0/1/2 = allele_1 homozygote / heterozygote / allele_2 homozygote,
-# see decode_diplotypes() in real_data_analysis/prepare_fip1_height.py).
-# The two alleles differ between markers, so a single shared legend would be
-# ambiguous; the base genotype is printed at the right end of each curve.
-genotype_base_labels <- list(
-  RAC875_rep_c105718_304 = c("0" = "CC", "1" = "CT", "2" = "TT"),
-  RAC875_rep_c105718_585 = c("0" = "TT", "1" = "TC", "2" = "CC"),
-  Kukri_c31546_66 = c("0" = "CC", "1" = "CT", "2" = "TT"),
-  wsnp_Ex_c7168_12311649 = c("0" = "AA", "1" = "AG", "2" = "GG")
-)
-curve_plot_data$allele_label <- mapply(
-  function(m, g) genotype_base_labels[[m]][[as.character(g)]],
-  curve_plot_data$marker, curve_plot_data$genotype,
-  USE.NAMES = FALSE, SIMPLIFY = TRUE
-)
-curve_end_labels <- do.call(
-  rbind,
-  lapply(
-    split(curve_plot_data,
-          list(curve_plot_data$marker, curve_plot_data$genotype)),
-    function(d) d[which.max(d$index), , drop = FALSE]
+write_2016 <- function(mix, fm, tp, extra) {
+  stopifnot(identical(mix$marker, fm$marker), identical(mix$marker, tp$marker),
+            !anyDuplicated(extra$marker), setequal(mix$marker, extra$marker))
+  extra <- extra[match(mix$marker, extra$marker), ]
+  z <- data.frame(mix[, c("marker", "chr", "pos", "mapped")],
+                  mix = mix$pval, fm = fm$pval, tp = tp$pval,
+                  rr = extra$rr, pg = extra$pg, mv = extra$mv)
+  z$mapped <- z$mapped & z$chr %in% chromosomes
+  write_gz(z, file.path(dat, "height_2016.tsv.gz"))
+  lambda <- function(stat, df) median(stat) / qchisq(.5, df)
+  audit <- data.frame(
+    method = c("mix", "fm", "tp", "rr", "pg", "mv"),
+    label = c("mixFunMap", "Functional Mapping", "Time-point GMMAT-minP",
+              "RR-GWAS", "Parameter GMMAT-minP", "GEMMA mvLMM"),
+    source = c("mix", "fm", "tp", "rr", "pg", "mv"),
+    lambda = c(lambda(mix$stat, 3), lambda(fm$stat[fm$df == 3], 3), NA,
+               lambda(qchisq(z$rr, 3, lower.tail = FALSE), 3), NA,
+               lambda(qchisq(z$mv, 22, lower.tail = FALSE), 22)),
+    n_qq = nrow(z), n_mapped = sum(z$mapped)
   )
-)
-# Spread labels vertically within a marker when the curve ends nearly
-# coincide (e.g. SPS1), otherwise the base texts would overlap.
-label_min_gap <- diff(range(curve_plot_data$fitted)) * 0.05
-curve_end_labels <- do.call(
-  rbind,
-  lapply(split(curve_end_labels, curve_end_labels$marker), function(d) {
-    d <- d[order(d$fitted), , drop = FALSE]
-    if (nrow(d) > 1L) {
-      for (i in 2:nrow(d)) {
-        if (d$fitted[i] - d$fitted[i - 1L] < label_min_gap) {
-          d$fitted[i] <- d$fitted[i - 1L] + label_min_gap
-        }
-      }
-    }
-    d
+  for (i in seq_len(nrow(audit))) {
+    p <- z[[audit$method[i]]]
+    audit$sig[i] <- sum(p < significant)
+    audit$suggestive_only[i] <- sum(p >= significant & p < suggestive)
+    audit$peak[i] <- z$marker[which.min(p)]
+    audit$min_p[i] <- min(p)
+  }
+  write_src(audit, "methods.csv")
+  tables <- list(mixfunmap = mix, ordinary_funmap = fm, minp = tp)
+  combined <- lapply(names(tables), function(key) {
+    x <- tables[[key]]
+    data.frame(mix[, c("marker", "chr", "pos", "mapped")], pval = x$pval,
+               converged = x$converged,
+               outer_converged = if (key == "mixfunmap") x$outer_converged else NA,
+               method = key, valid = is.finite(x$pval) & x$pval > 0 & x$pval <= 1 & x$converged)
   })
-)
-gsd_plot_data <- top4_gsd_interpretability$curve
-gsd_plot_data$marker_label <- factor(
-  top4_marker_labels[gsd_plot_data$marker],
-  levels = unname(top4_marker_labels[top4_markers_interpretability])
-)
-
-# Stack the two views in one figure: adjusted genotype-mean curves on top,
-# conditional genetic SD below, sharing the marker strips and the x axis.
-view_levels <- c("Genotype mean", "Genetic SD")
-genotype_levels <- levels(curve_plot_data$genotype_label)
-combined_plot_data <- rbind(
-  data.frame(
-    marker_label = curve_plot_data$marker_label,
-    index = curve_plot_data$index,
-    y = curve_plot_data$fitted,
-    genotype_label = curve_plot_data$genotype_label,
-    view = factor(view_levels[1L], levels = view_levels)
-  ),
-  data.frame(
-    marker_label = gsd_plot_data$marker_label,
-    index = gsd_plot_data$index,
-    y = gsd_plot_data$genetic_sd,
-    genotype_label = factor(NA_character_, levels = genotype_levels),
-    view = factor(view_levels[2L], levels = view_levels)
-  )
-)
-curve_end_labels$y <- curve_end_labels$fitted
-curve_end_labels$view <- factor(view_levels[1L], levels = view_levels)
-hline_data <- data.frame(
-  yintercept = 0,
-  view = factor(view_levels[2L], levels = view_levels)
-)
-panel_fg <- ggplot2::ggplot(
-  combined_plot_data,
-  ggplot2::aes(x = .data$index, y = .data$y)
-) +
-  ggplot2::geom_hline(
-    data = hline_data, ggplot2::aes(yintercept = .data$yintercept),
-    color = "#9CA3AF", linetype = "dashed", linewidth = 0.35
-  ) +
-  ggplot2::geom_line(
-    data = combined_plot_data[combined_plot_data$view == view_levels[1L], ],
-    ggplot2::aes(color = .data$genotype_label, group = .data$genotype_label),
-    linewidth = 0.9
-  ) +
-  ggplot2::geom_line(
-    data = combined_plot_data[combined_plot_data$view == view_levels[2L], ],
-    color = "#7B2CBF", linewidth = 0.9
-  ) +
-  ggplot2::geom_text(
-    data = curve_end_labels,
-    ggplot2::aes(label = .data$allele_label, color = .data$genotype_label),
-    hjust = 0, nudge_x = diff(range(curve_plot_data$index)) * 0.02,
-    size = 2.8, fontface = "bold", show.legend = FALSE
-  ) +
-  ggplot2::facet_grid(view ~ marker_label, scales = "free_y") +
-  ggplot2::scale_color_manual(
-    values = c("g=0" = "#0072B2", "g=1" = "#E69F00", "g=2" = "#009E73")
-  ) +
-  ggplot2::scale_x_continuous(
-    breaks = function(x) pretty(x, 3),
-    expand = ggplot2::expansion(mult = c(0.01, 0.24))
-  ) +
-  ggplot2::coord_cartesian(clip = "off") +
-  ggplot2::labs(x = NULL, y = NULL) +
-  panel_theme() +
-  ggplot2::theme(
-    legend.position = "none",
-    strip.text.x = ggplot2::element_text(size = 9, face = "plain"),
-    strip.text.y = ggplot2::element_blank(),
-    strip.background = ggplot2::element_rect(fill = "#F3F4F6", color = "#D1D5DB"),
-    strip.background.y = ggplot2::element_blank(),
-    plot.margin = ggplot2::margin(5.5, 14, 5.5, 5.5)
-  )
-
-save_panel(panel_fg, paste0(stem, "_fg_top4_genotype_curves_and_genetic_sd"),
-           7.2, 3.1)
-
-cat("FIP1 top-four interpretability panels written to: ",
-    normalizePath(figure_dir, winslash = "/", mustWork = TRUE), "\n", sep = "")
-
-# ---------------------------------------------------------------------------
-# Panel h: two-ring inward-facing circular Manhattan (21 chromosomes)
-#   outer ring = Functional Mapping, inner ring = GMMAT-minP; peaks point
-#   toward the center. Style follows the rice circular Manhattan (panel d of
-#   Figure 4): subgenome colors, black ideogram band, tangential chromosome
-#   labels, per-ring Bonferroni (red dashed) and suggestive (grey dotted)
-#   threshold circles, red highlights for loci passing the suggestive
-#   threshold, and a small radial -log10(p) axis per ring in the top gap.
-# ---------------------------------------------------------------------------
-
-make_panel_h <- function() {
-  gap_frac <- 0.012
-  fm_scan <- scan[scan$method == "ordinary_funmap" & scan$mapped &
-                    scan$chr %in% chroms21, , drop = FALSE]
-  minp_scan <- scan[scan$method == "minp" & scan$mapped &
-                      scan$chr %in% chroms21, , drop = FALSE]
-  chr_max <- tapply(fm_scan$pos, as.character(fm_scan$chr), max)[chroms21]
-  gap <- gap_frac * sum(as.numeric(chr_max))
-  offsets <- c(0, cumsum(as.numeric(chr_max) + gap)[-length(chr_max)])
-  names(offsets) <- chroms21
-  total_len <- sum(as.numeric(chr_max)) + length(chroms21) * gap
-  start_gap <- 0.030 * total_len
-  x_total <- total_len + start_gap
-  x_shift <- stats::setNames(offsets + start_gap, chroms21)
-  chr_ticks <- x_shift + as.numeric(chr_max) / 2
-
-  subgenome_colors <- c(A = "#1F78B4", B = "#FF7F00", D = "#6A3D9A")
-  prep <- function(df, task) {
-    df <- df[is.finite(df$pval) & df$pval > 0,
-             c("marker", "chr", "pos", "pval")]
-    df$chr <- as.character(df$chr)
-    df$task <- task
-    df$neglog10p <- -log10(pmax(df$pval, 1e-300))
-    df$x <- x_shift[df$chr] + df$pos
-    df$pt_color <- unname(subgenome_colors[sub("^chr\\d+", "", df$chr)])
-    df
-  }
-  dat <- rbind(prep(fm_scan, "fm"), prep(minp_scan, "minp"))
-
-  # Ring geometry: each ring has a baseline circle; points extend INWARD
-  # from the baseline. A center hole keeps the inner ring readable.
-  hole <- 7
-  ring_gap <- 2.2
-  ring_max <- c(fm = max(dat$neglog10p[dat$task == "fm"]),
-                minp = max(dat$neglog10p[dat$task == "minp"]))
-  ring_base <- c(
-    minp = hole + ring_max[["minp"]],
-    fm = hole + ring_max[["minp"]] + ring_gap + ring_max[["fm"]]
-  )
-  dat$y <- ring_base[dat$task] - dat$neglog10p
-
-  # Curated minP loci (same annotation source as linear panel d) are
-  # highlighted in red in the inner ring; the inflated Functional Mapping
-  # scan is left unhighlighted, as in linear panel e.
-  ann_minp <- collapse_by_gene(
-    annotation[annotation$Method == "minP", , drop = FALSE]
-  )
-  hl <- data.frame()
-  if (nrow(ann_minp)) {
-    hit <- match(ann_minp$Marker, minp_scan$marker)
-    hl <- data.frame(
-      x = x_shift[ann_minp$Chr] + ann_minp$`Position (bp)`,
-      y = ring_base[["minp"]] - ifelse(
-        is.na(hit), -log10(pmax(ann_minp$`P value`, 1e-300)),
-        -log10(pmax(minp_scan$pval[hit], 1e-300))
-      )
-    )
-  }
-
-  # Threshold circles per ring (Bonferroni red dashed, suggestive grey).
-  thr_df <- do.call(rbind, lapply(c("fm", "minp"), function(task) {
-    data.frame(task = task,
-               name = levels(threshold_lines$name),
-               y = ring_base[[task]] - threshold_lines$y)
-  }))
-  thr_df$linetype <- ifelse(startsWith(thr_df$name, "Bonferroni"),
-                            "dashed", "dotted")
-
-  # Outermost black chromosome ideogram band with white gaps.
-  ideo_df <- data.frame(
-    xmin = x_shift, xmax = x_shift + as.numeric(chr_max),
-    ymin = ring_base[["fm"]] + 1.5, ymax = ring_base[["fm"]] + 2.9
-  )
-
-  # Chromosome labels outside the ideogram band, rotated tangentially.
-  chr_label_df <- data.frame(
-    x = unname(chr_ticks),
-    y = ring_base[["fm"]] + 4.6,
-    label = paste0("Chr", sub("chr", "", chroms21)),
-    angle = -360 * (unname(chr_ticks) / x_total)
-  )
-
-  # Small radial axis (0, 2, 4, ...) per ring inside the widened top gap.
-  axis_df <- do.call(rbind, lapply(c("fm", "minp"), function(task) {
-    step <- if (ring_max[[task]] > 20) 5 else 2
-    v <- seq(0, floor(ring_max[[task]] / step) * step, by = step)
-    data.frame(task = task, x = start_gap * 0.62,
-               y = ring_base[[task]] - v, label = v)
-  }))
-  axis_x <- start_gap * 0.62
-  axis_line_df <- data.frame(
-    task = c("fm", "minp"),
-    y0 = ring_base[c("fm", "minp")],
-    y1 = ring_base[c("fm", "minp")] - ring_max[c("fm", "minp")]
-  )
-  tick_len <- 0.0018 * x_total
-
-  ggplot2::ggplot(dat, ggplot2::aes(.data$x, .data$y)) +
-    ggplot2::geom_hline(
-      data = data.frame(y = unname(ring_base)),
-      ggplot2::aes(yintercept = .data$y),
-      color = "#9CA3AF", linewidth = 0.3
-    ) +
-    ggplot2::geom_point(color = dat$pt_color, size = 0.4, na.rm = TRUE) +
-    ggplot2::geom_point(
-      data = hl, ggplot2::aes(.data$x, .data$y),
-      color = "#D62728", size = 0.9
-    ) +
-    ggplot2::geom_hline(
-      data = thr_df,
-      ggplot2::aes(yintercept = .data$y, linetype = .data$linetype),
-      color = ifelse(startsWith(thr_df$name, "Bonferroni"), "#D62728", "#7F7F7F"),
-      linewidth = 0.35, show.legend = FALSE
-    ) +
-    ggplot2::scale_linetype_identity() +
-    ggplot2::geom_segment(
-      data = axis_line_df,
-      ggplot2::aes(x = axis_x, xend = axis_x, y = .data$y0, yend = .data$y1),
-      color = "#374151", linewidth = 0.55, inherit.aes = FALSE
-    ) +
-    ggplot2::geom_segment(
-      data = axis_df,
-      ggplot2::aes(x = axis_x - tick_len, xend = axis_x,
-                   y = .data$y, yend = .data$y),
-      color = "#374151", linewidth = 0.45, inherit.aes = FALSE
-    ) +
-    ggplot2::geom_text(
-      data = axis_df,
-      ggplot2::aes(x = .data$x, y = .data$y, label = .data$label),
-      size = 2.6, color = "#111827", hjust = -0.4
-    ) +
-    ggplot2::geom_rect(
-      data = ideo_df,
-      ggplot2::aes(xmin = .data$xmin, xmax = .data$xmax,
-                   ymin = .data$ymin, ymax = .data$ymax),
-      fill = "black", inherit.aes = FALSE
-    ) +
-    ggplot2::geom_text(
-      data = chr_label_df,
-      ggplot2::aes(x = .data$x, y = .data$y, label = .data$label,
-                   angle = .data$angle),
-      size = 3.0, color = "#111827"
-    ) +
-    ggplot2::coord_polar(theta = "x") +
-    ggplot2::scale_y_continuous(limits = c(0, ring_base[["fm"]] + 6.2),
-                                expand = c(0, 0)) +
-    ggplot2::labs(x = NULL, y = NULL) +
-    ggplot2::theme_void(base_size = 9) +
-    ggplot2::theme(
-      legend.position = "none",
-      plot.background = ggplot2::element_rect(fill = "white", color = NA),
-      plot.margin = ggplot2::margin(4, 4, 4, 4)
-    )
+  write_gz(do.call(rbind, combined), file.path(scans, "three_method_results.tsv.gz"))
+  hits <- match(audit$peak[1:3], z$marker)
+  summary <- data.frame(method = names(tables), n_markers_requested = nrow(z),
+                        n_valid = vapply(combined, function(x) sum(x$valid), integer(1)),
+                        lambda_gc = audit$lambda[1:3], top_marker = z$marker[hits],
+                        top_chr = z$chr[hits], top_pos = z$pos[hits], top_p = audit$min_p[1:3],
+                        n_genomewide_significant = audit$sig[1:3], genomewide_alpha = significant)
+  summary$valid_fraction <- summary$n_valid / nrow(z)
+  write.table(summary, file.path(scans, "method_summary.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
 }
 
-panel_h <- make_panel_h()
-save_panel(panel_h, paste0(stem, "_h_circular_manhattan"), 7.2, 6.4)
+write_years <- function(panels, estimates) {
+  associations <- traits <- leads <- curves <- effects <- counts <- list()
+  for (i in seq_along(panels)) {
+    year <- years[i]
+    p <- panels[[i]]
+    m <- estimates[[i]]$scan
+    calendar <- function(t) as.character(p$dates[match(t, p$index)])
+    if (year == 2016L) {
+      obs <- data.frame(day = p$index, date = p$dates, p$pheno, check.names = FALSE)
+      write_gz(obs, file.path(dat, "phenotype_height_FPWW012_matrix.tsv.gz"))
+    } else {
+      traits[[i - 1L]] <- data.frame(year, date = p$dates, day = p$index,
+                                     mean_m = rowMeans(p$pheno), p$pheno, check.names = FALSE)
+    }
+    keep <- m$mapped & m$chr %in% chromosomes & is.finite(m$pos)
+    associations[[i]] <- data.frame(
+      year, marker = m$marker, chr = m$chr, pos_bp = m$pos, plotted = keep, p = m$pval,
+      rank = rank(m$pval, ties.method = "min"), tmk1 = tmk_labels[match(m$marker, tmk)]
+    )
+    ids <- match(tmk, m$marker)
+    leads[[i]] <- data.frame(
+      associations[[i]][ids, ], A_m = m$betaA[ids], K = m$betaK[ids], T0_days = m$betaT0[ids],
+      significance = ifelse(m$pval[ids] < significant, "significant",
+                            ifelse(m$pval[ids] < suggestive, "suggestive", "below")),
+      used_for_curves = tmk %in% focal
+    )
+    counts[[i]] <- data.frame(year, n = ncol(p$pheno), dates = nrow(p$pheno),
+                              snp_n = nrow(m), snp_plotted = sum(keep),
+                              sig = sum(m$pval < significant),
+                              sug_only = sum(m$pval >= significant & m$pval < suggestive),
+                              lambda = median(m$stat) / qchisq(.5, 3))
+    cv <- estimates[[i]]$curves
+    gsd <- estimates[[i]]$effects
+    ann <- p$marker_map[match(cv$marker, p$marker_map$marker_id), ]
+    geno <- paste0(ifelse(cv$genotype == 2, ann$allele_2, ann$allele_1),
+                   ifelse(cv$genotype == 0, ann$allele_1, ann$allele_2))
+    curves[[i]] <- data.frame(year, locus = loci[match(cv$marker, focal)], marker = cv$marker,
+                              day = cv$index, date = calendar(cv$index), dose = cv$genotype,
+                              genotype = geno, n_called = cv$n_genotype,
+                              weight = cv$weight, fit_m = cv$fitted)
+    effects[[i]] <- data.frame(year, locus = loci[match(gsd$marker, focal)], marker = gsd$marker,
+                               day = gsd$index, date = calendar(gsd$index),
+                               genetic_sd_m = gsd$genetic_sd)
+  }
+  all <- do.call(rbind, associations)
+  overlap <- unique(all[all$p < suggestive, c("marker", "chr", "pos_bp")])
+  names(overlap)[3] <- "pos"
+  for (i in seq_along(years)) {
+    a <- associations[[i]]
+    at <- match(overlap$marker, a$marker)
+    overlap[[paste0("pval_", years[i])]] <- a$p[at]
+    overlap[[paste0("rank_", years[i])]] <- a$rank[at]
+  }
+  overlap$pass_years <- rowSums(overlap[paste0("pval_", years)] < suggestive, na.rm = TRUE)
+  overlap$recurrent <- overlap$pass_years >= 2
+  overlap$locus <- c(loci, tmk_labels[3])[match(overlap$marker, c(focal, tmk[3]))]
+  overlap$curve_marker <- overlap$marker %in% focal
+  write_src(overlap[order(-overlap$pass_years, overlap$rank_2016), ], "B_overlap.csv")
+  write_src(do.call(rbind, traits), "A_observed_height_m.csv")
+  write_gz(all, file.path(dat, "B_associations.tsv.gz"))
+  write_src(do.call(rbind, leads), "B_TMK1.csv")
+  write_src(do.call(rbind, curves), "C_genotype_means_m.csv")
+  write_src(do.call(rbind, effects), "D_genetic_sd_m.csv")
+  write_src(do.call(rbind, counts), "annual_counts.csv")
+}
 
-message("FIP1 circular Manhattan written to: ", figure_dir)
+run_height <- function() {
+  dir.create(scans, showWarnings = FALSE, recursive = TRUE)
+  dir.create(dat, showWarnings = FALSE, recursive = TRUE)
+  old <- options(mixFunMap.reml_workers = cores)
+  on.exit(options(old))
+  panels <- read_panels()
+  saveRDS(height_thresholds(panels[[1]]), file.path(scans, "thresholds.rds"))
+  extra <- extra_scans("height", inputs_dir)
+  estimates <- Map(fit_height, panels, years)
+  write_years(panels, estimates)
+  tp <- run_tp(panels[[1]])
+  fm <- run_fm(panels[[1]])
+  write_2016(estimates[[1]]$scan, fm, tp, extra)
+}
+
+check_results <- function() {
+  z <- read.delim(file.path(dat, "height_2016.tsv.gz"))
+  info <- read_src("methods.csv")
+  stopifnot(identical(info$method, c("mix", "fm", "tp", "rr", "pg", "mv")),
+            nrow(z) == 18583L, !anyDuplicated(z$marker), sum(z$mapped) == 16503L,
+            all(info$n_qq == nrow(z)), all(info$n_mapped == sum(z$mapped)),
+            identical(which(is.na(info$lambda)), c(3L, 5L)))
+  for (i in 1:6) {
+    p <- z[[info$method[i]]]
+    stopifnot(all(is.finite(p) & p > 0 & p <= 1), sum(p < significant) == info$sig[i],
+              sum(p < suggestive) == info$sig[i] + info$suggestive_only[i],
+              z$marker[which.min(p)] == info$peak[i], abs(min(p) / info$min_p[i] - 1) < 1e-10)
+  }
+  if (mode != "check") return(invisible(NULL))
+  panels <- read_panels()
+  all <- read.delim(file.path(dat, "B_associations.tsv.gz"))
+  observed <- read_src("A_observed_height_m.csv")
+  annual <- read_src("annual_counts.csv")
+  ref <- read.delim(file.path(scans, "three_method_results.tsv.gz"))
+  stopifnot(all(ref$valid), identical(panels[[1]]$map$marker, z$marker),
+            all(info$sig == c(3, 2685, 0, 0, 0, 1)),
+            all(info$suggestive_only == c(12, 594, 1, 3, 0, 4)),
+            file.exists(file.path(dat, "wheat_original.tif")))
+  for (i in 1:3) {
+    r <- ref[ref$method == c("mixfunmap", "ordinary_funmap", "minp")[i], ]
+    stopifnot(identical(z$marker, r$marker), max(abs(z[[info$method[i]]] - r$pval)) < 1e-12)
+    a <- all[all$year == years[i], ]
+    m <- read.delim(file.path(scans, paste0(years[i], "_scan.tsv.gz")))
+    stopifnot(identical(a$marker, m$marker), identical(m$marker, panels[[i]]$map$marker),
+              all(a$rank == rank(m$pval, ties.method = "min")),
+              max(abs(a$p - m$pval)) < 1e-12, sum(a$plotted) == annual$snp_plotted[i],
+              sum(a$p < significant) == annual$sig[i],
+              sum(a$p < suggestive) == annual$sig[i] + annual$sug_only[i])
+    h <- if (i == 1L) read.delim(file.path(dat, "phenotype_height_FPWW012_matrix.tsv.gz"),
+                                  check.names = FALSE)[, -(1:2)] else
+      observed[observed$year == years[i], -(1:4)]
+    stopifnot(identical(names(h), colnames(panels[[i]]$pheno)),
+              max(abs(as.matrix(h) - panels[[i]]$pheno)) < 1e-12)
+  }
+  for (key in c("fm", "tp")) {
+    raw_file <- if (key == "fm") "ordinary_funmap_results.tsv.gz" else "minp_results.tsv.gz"
+    scan <- read.delim(file.path(scans, raw_file))
+    stopifnot(identical(scan$marker, z$marker), max(abs(scan$pval - z[[key]])) < 1e-12)
+  }
+  cuts <- readRDS(file.path(scans, "thresholds.rds"))
+  stopifnot(cuts$thresholds$meff_r2_0.2$threshold == significant,
+            cuts$thresholds$suggestive$threshold == suggestive)
+  hits <- read_src("B_overlap.csv")
+  stopifnot(nrow(hits) == 17L, setequal(hits$marker[hits$recurrent], tmk),
+            nrow(read_src("B_TMK1.csv")) == 9L,
+            nrow(read_src("C_genotype_means_m.csv")) == 690L,
+            nrow(read_src("D_genetic_sd_m.csv")) == 276L,
+            all(file.exists(file.path(results_dir, "figures", c("Figure4.pdf", "FigureS5.pdf", "FigureS6.pdf")))))
+  message("Checks passed.")
+}
+
+plot_height_2016 <- function() {
+  font <- "Arial"
+  z <- read.delim(file.path(dat, "height_2016.tsv.gz"))
+  info <- read_src("methods.csv")
+  F4W <- 5500; F4H <- 6597; px <- 4.4
+  tile <- c(left=2940,top=341,right=5330,bottom=1780)
+  tw <- unname(tile[3]-tile[1]); th <- unname(tile[4]-tile[2])
+  cols <- c("#0065AD","#D55E00","#008969","#8450AB","#60544A","#C93270")
+  marks <- c(16L,17L,15L,23L,4L,25L)
+  ordered <- setNames(lapply(info$method,function(m) {
+   p <- sort(z[[m]])
+   list(x=-log10((seq_along(p)-.5)/length(p)),y=-log10(p))
+  }),info$method)
+  qq <- function(scale) {
+   txt <- function(x,y,label,size,col="black",align=.5) {
+     grid.text(label,x,y,default.units="native",hjust=align,vjust=.5,
+               gp=gpar(fontfamily=font,fontsize=size*scale,col=col))
+   }
+   seg <- function(x,y,x2,y2,col="#E5E7EB",wid=1.2,sty=1){
+     grid.segments(x,y,x2,y2,default.units="native",
+                   gp=gpar(col=col,lwd=wid*scale*96/72,lty=sty,lineend="butt"))
+   }
+   frame <- function(x,y,w,h,edge=NA,fill=NA,stroke=1.15) {
+     grid.rect(x+w/2,y+h/2,default.units="native",width=unit(w*scale,"bigpts"),
+               height=unit(h*scale,"bigpts"),gp=gpar(col=edge,fill=fill,lwd=stroke*scale*96/72))
+   }
+   glyph <- function(x,y,sz,opacity=1) {
+     color <- adjustcolor(cols[1],alpha.f=opacity)
+     grid.points(unit(x,"native"),unit(y,"native"),pch=marks[1],size=unit(sz*scale,"bigpts"),
+                 gp=gpar(col=color,fill=color))
+   }
+   left <- 3102/px; right <- 5292/px; top <- 366/px; bottom <- 1739/px
+   X <- function(v)(3199.5+436.45*v)/px
+   Y <- function(v)bottom-(bottom-top)*(.045+v*.91/5.5)
+   frame(tile[1]/px,tile[2]/px,tw/px,th/px,fill="white")
+   yt <- 0:5
+   seg(left,Y(yt),right,Y(yt))
+   seg(X(0:4),top,X(0:4),bottom)
+   seg(X(0),Y(0),right,Y((5292-3199.5)/436.45),"#333333",1.75,"43")
+   q <- ordered$mix
+   stopifnot(length(q$x)==info$n_qq[1],max(X(q$x))<right,min(Y(q$y))>top)
+   glyph(X(q$x),Y(q$y),7.2,.78)
+   frame(left+7,top+1,261,36,fill="white")
+   glyph(left+22,top+20,14.5)
+   txt(left+37,top+20,sprintf("%s (\u03bb = %.3f)",info$label[1],info$lambda[1]),
+       21.4,align=0)
+   frame(left,top,right-left,bottom-top,"#383838",stroke=1.25)
+   seg(left-5.1,Y(yt),left,Y(yt),"#383838",1.19)
+   txt(left-10,Y(yt),as.character(yt),23.7,align=1)
+   seg(X(0:4),bottom,X(0:4),bottom+5,"#383838",1.19)
+  }
+  draw4 <- function(original=NULL,part=FALSE) {
+   grid.newpage()
+   w <- if(part)tw else F4W
+   h <- if(part)th else F4H
+   x <- if(part)tile[1] else 0
+   y <- if(part)tile[2] else 0
+   if(!is.null(original))grid.raster(original,x=.5,y=.5,width=unit(1,"npc"),height=unit(1,"npc"),interpolate=TRUE)
+   pushViewport(viewport(xscale=(x+c(0,w))/px,yscale=(y+c(h,0))/px))
+   qq(dev.size("in")[1]*72*px/w)
+   popViewport()
+  }
+  template <- function() {
+   base <- tiff::readTIFF(file.path(dat,"wheat_original.tif"),native=TRUE)
+   stopifnot(all(dim(base)==c(F4H,F4W)))
+   for(row in tile[2]:(tile[4]-1)) base[row*F4W+seq.int(tile[1]+1,tile[3])] <- -1L
+   base
+  }
+  draw6a <- function(){
+   txt(1.8,4.4,"A",14.5,adj=0)
+   panel <- function(x,y,w,h,edge=axiscol,fill=NA,stroke=.17) {
+     grid.rect(x+w/2,y+h/2,default.units="native",width=unit(w,"mm"),height=unit(h,"mm"),
+               gp=gpar(col=edge,fill=fill,lwd=lw(stroke)))
+   }
+   symbol <- function(x,y,j,key=FALSE) {
+     color <- adjustcolor(cols[j],alpha.f=if(key)1 else .68)
+     size <- if(key)c(NA,6.8,5.5,7.3,5.6,7.8) else c(NA,1.60,2.12,3.12,2.48,3.38)
+     grid.points(unit(x,"native"),unit(y,"native"),pch=marks[j],size=unit(size[j],"bigpts"),
+                 gp=gpar(col=color,fill=if(j%in%c(4,6))NA else color,
+                         lwd=lw(if(key).24 else if(j==2).08 else .16)))
+   }
+   label <- function(j){
+     if(is.na(info$lambda[j]))return(info$label[j])
+     sprintf("%s (\u03bb = %.3f)",info$label[j],info$lambda[j])
+   }
+   axes <- function(x,y,w,h,yt,ids,inset=FALSE){
+     xt <- if(inset)c(0,2,4) else 0:4
+     ticksize <- if(inset)7.0 else 9.0
+     ticklen <- if(inset).65 else .92
+     xmax <- 4.65
+     Xq <- function(v)x+w*(.034+.932*v/xmax)
+     Yq <- function(v)y+h*(.952-.904*v/max(yt))
+     segment(x,Yq(yt),x+w,Yq(yt),"#E3E6EA",if(inset).115 else .16)
+     segment(Xq(xt),y,Xq(xt),y+h,"#E3E6EA",if(inset).115 else .16)
+     segment(x-ticklen,Yq(yt),x,Yq(yt),width=.15)
+     txt(x-ticklen-.68,Yq(yt),as.character(yt),ticksize,adj=1)
+     segment(Xq(xt),y+h,Xq(xt),y+h+ticklen,width=.15)
+     txt(Xq(xt),y+h+if(inset)2.10 else 2.87,as.character(xt),ticksize)
+     segment(Xq(0),Yq(0),Xq(xmax),Yq(xmax),axiscol,if(inset).15 else .23,"43")
+     for(j in ids){
+       q <- ordered[[info$method[j]]]
+       stopifnot(length(q$x)==info$n_qq[j],max(q$x)<xmax,max(q$y)<max(yt))
+       xx <- Xq(q$x); yy <- Yq(q$y)
+       if(!inset){
+         for(rect in list(fmBox,keyBox))
+           stopifnot(all(xx>rect[1]+rect[3]+.9 | yy>rect[2]+rect[4]+.9))
+       }
+       symbol(xx,yy,j)
+     }
+     panel(x,y,w,h,stroke=if(inset).145 else .18)
+   }
+   x <- 14; y <- 4.8; w <- 163; h <- 58.4
+   fmBox <- c(x+.15,y+.15,56.1,32.5)
+   keyBox <- c(70,y+.15,52,22.6)
+   axes(x,y,w,h,0:7,c(3,5,4,6))
+   txt(4.7,y+h/2,expression(Observed~-log[10](italic(P))),10.8,rot=90)
+   txt(x+w/2,y+h+7.35,expression(Expected~-log[10](italic(P))),10.8)
+   for(rect in list(fmBox,keyBox))panel(rect[1],rect[2],rect[3],rect[4],NA,"white")
+   axes(22.7,12.4,44,21.2,seq(0,20,5),2,TRUE)
+   symbol(21.15,8.8,2,TRUE)
+   txt(23.9,8.8,label(2),9.1,adj=0)
+   for(j in 3:6) {
+     ky <- 8.8+(j-3)*5.1
+     symbol(75.3,ky,j,TRUE)
+     txt(78.25,ky,label(j),9.1,adj=0)
+   }
+  }
+  cw <- 183; ringHeight <- 186; qqHeight <- 74; ch <- qqHeight+ringHeight
+  cc <- paste0("chr",rep(1:7,each=3),c("A","B","D"))
+  subcols <- c(A="#1F78B4",B="#FF7F00",D="#6A3D9A")
+  zz <- z[z$mapped,]
+  chrlen <- as.double(tapply(zz$pos,zz$chr,max)[cc])
+  ix <- match(zz$chr,cc)
+  stopifnot(nrow(zz)==16503L,all(is.finite(ix)),all(zz$pos>0),all(is.finite(chrlen)))
+  gap <- sum(chrlen)*.012
+  gstart <- c(0,cumsum(head(chrlen,-1)+gap))
+  glen <- sum(chrlen)+gap*20
+  opening <- 24.5
+  theta <- function(bp) opening+(360-2*opening)*bp/glen
+  ang <- theta(gstart[ix]+zz$pos)
+  starts <- theta(gstart); ends <- theta(gstart+chrlen)
+  mid <- (starts+ends)/2
+  ptcol <- unname(subcols[substring(zz$chr,5)])
+  stopifnot(all(!is.na(ptcol)),all(ang>=opening & ang<=360-opening+1e-6))
+  fmcol <- "#D62728"; sugcol <- "#73777B"; axiscol <- "#343941"
+  thr <- -log10(c(.05/3270,1/18583))
+  track <- 2:6
+  rmax <- c(20,7,7,7,7)
+  depth <- c(15.95,10.65,10.65,10.65,10.65)
+  outer <- 80.85-c(0,cumsum(head(depth,-1)+c(2.98,1.87,1.87,1.87)))
+  inner <- outer-depth
+  cx <- cw/2; cy <- 84.8
+  X <- function(r,t)cx+r*sin(t*pi/180)
+  Y <- function(r,t)cy-r*cos(t*pi/180)
+  lw <- function(mm)mm*96/25.4
+  txt <- function(x,y,lab,sz,rot=0,adj=.5,col="black"){
+   grid.text(lab,x,y,hjust=adj,vjust=.5,rot=rot,default.units="native",
+             gp=gpar(fontfamily=font,fontsize=sz,col=col,lineheight=.96))
+  }
+  segment <- function(x,y,x1,y1,col=axiscol,width=.16,lty=1){
+   grid.segments(x,y,x1,y1,default.units="native",gp=gpar(col=col,lwd=lw(width),lineend="butt",lty=lty))
+  }
+  arc <- function(r,t0=opening,t1=360-opening,col="black",width=.15,lty=1) {
+   t <- seq(t0,t1,length.out=ceiling((t1-t0)*3)+1L)
+   grid.lines(X(r,t),Y(r,t),default.units="native",gp=gpar(col=col,lwd=lw(width),lty=lty,lineend="butt",linejoin="round"))
+  }
+  dot <- function(x,y,r,fill,edge=NA,stroke=.12){
+   grid.circle(x,y,r=unit(r,"mm"),default.units="native",gp=gpar(col=edge,fill=fill,lwd=lw(stroke)))
+  }
+  ring <- function(k){
+   i <- track[k]
+   p <- zz[[info$method[i]]]
+   h <- -log10(p)
+   radius <- function(val) outer[k]-val*depth[k]/rmax[k]
+   stopifnot(max(h)<rmax[k],max(thr)<rmax[k],min(h)>=0,
+             abs(min(p)/info$min_p[i]-1)<1e-10,min(radius(h))>=inner[k])
+   arc(outer[k],col="#9CA3AF",width=.165)
+   sz <- c(.178,.176,.169,.155,.133)[k]
+   dot(X(radius(h),ang),Y(radius(h),ang),sz,ptcol)
+   arc(radius(thr[2]),col=sugcol,width=.165,lty="14")
+   arc(radius(thr[1]),col=fmcol,width=.18,lty="53")
+   pass <- which(h>thr[2])
+   if(k>1 && length(pass)){
+     rr <- radius(h[pass])
+     dot(X(rr,ang[pass]),Y(rr,ang[pass]),.415,fmcol,"white",.085)
+   }
+   a <- 21.6
+   u <- if(k==1)seq(0,20,5) else c(0,2,4,6)
+   ri <- radius(u)
+   segment(X(outer[k],a),Y(outer[k],a),X(inner[k],a),Y(inner[k],a),width=.21)
+   segment(X(ri,a),Y(ri,a),X(ri,a)-.66,Y(ri,a)-.23,width=.16)
+   txt(X(ri,a)-1.04,Y(ri,a)-.31,as.character(u),6.6,adj=1,col=axiscol)
+   lab <- c("Functional Mapping","Time-point GMMAT-minP","RR-GWAS","Parameter\nGMMAT-minP","GEMMA\nmvLMM")[k]
+   txt(cx-1.75,cy-mean(c(outer[k],inner[k]))-ifelse(k==5,.85,0),lab,
+       c(9.15,8.9,9.15,8.7,8.05)[k])
+  }
+  draw6b <- function(){
+   pushViewport(viewport(x=.5,y=0,just=c("center","bottom"),
+                         width=unit(cw,"mm"),height=unit(ringHeight,"mm"),
+                         xscale=c(0,cw),yscale=c(ringHeight,0)))
+   txt(1.8,4.4,"B",14.5,adj=0)
+   for(k in 1:5)ring(k)
+   for(j in seq_along(cc)){
+     arc(83.0,starts[j],ends[j],width=1.92)
+     rot <- -mid[j]+ifelse(mid[j]>90 & mid[j]<270,180,0)
+     txt(X(86.9,mid[j]),Y(86.9,mid[j]),sub("chr","Chr",cc[j]),9.15,rot=rot)
+   }
+   txt(cx,cy,expression(-log[10](italic(P))),10.2)
+   ly <- 179.9
+   txt(28.15,ly,"Subgenome",9.35,adj=0)
+   for(j in 1:3) {
+      x <- 50.05+10.0*(j-1)
+      dot(x,ly,1.02,subcols[j])
+      txt(x+2.25,ly,names(subcols)[j],9.4,adj=0)
+   }
+   segment(93.45,ly,101.65,ly,fmcol,.30,"53")
+   txt(103.05,ly,"Bonferroni",9.35,adj=0)
+   segment(128.75,ly,136.95,ly,sugcol,.31,"14")
+   txt(138.35,ly,"Suggestive",9.35,adj=0)
+   popViewport()
+  }
+  draw6 <- function(){
+   grid.newpage()
+   pushViewport(viewport(width=unit(cw,"mm"),height=unit(ch,"mm"),xscale=c(0,cw),yscale=c(ch,0)))
+   draw6a()
+   draw6b()
+   popViewport()
+  }
+  if (is_official) {
+    base <- template()
+    cairo_pdf(file.path(figure_dir, "Figure4.pdf"), width = 183/25.4, height = 183*F4H/F4W/25.4,
+              family = font, bg = "white", fallback_resolution = 600)
+    tryCatch(draw4(base), finally = dev.off())
+  }
+  cairo_pdf(file.path(figure_dir, "FigureS6.pdf"), width = cw/25.4, height = ch/25.4,
+            family = font, bg = "white", fallback_resolution = 600)
+  tryCatch(draw6(), finally = dev.off())
+}
+
+plot_height_years <- function() {
+  ph <- read_src("A_observed_height_m.csv")
+  s <- read.delim(file.path(dat,"B_associations.tsv.gz"),stringsAsFactors=FALSE)
+  s <- s[s$plotted,]
+  cg <- read_src("C_genotype_means_m.csv")
+  gs <- read_src("D_genetic_sd_m.csv")
+  lead <- read_src("B_TMK1.csv")
+  chr <- paste0(rep(1:7,each=3),c("A","B","D"))
+  s$cn <- match(sub("^chr","",s$chr),chr)
+  maxbp <- as.double(tapply(s$pos_bp,s$cn,max))
+  offset <- c(0,head(cumsum(maxbp),-1L))
+  s$xx <- (offset[s$cn]+s$pos_bp)/sum(maxbp)
+  s$yy <- -log10(s$p)
+  s$col <- rep(c("#1F78B4","#FF7F00","#6A3D9A"),7)[s$cn]
+  stopifnot(nrow(ph)==47, ncol(ph)==307,identical(as.integer(table(s$year)),c(16503L,16478L,16478L)),all(is.finite(s$xx)),
+   nrow(lead)==9L,all(is.finite(s$yy)),all(s$yy>=0),nrow(cg)==690L,nrow(gs)==276L,all(is.finite(gs$genetic_sd_m)))
+  W <- 183; H <- 238; L <- 15.2; R <- W-2; span <- R-L; font <- "Arial"
+  gridcol <- "#E3E6EA"; border <- "#343434"; strip <- "#F3F4F6"
+  blue <- "#0072B2"; amber <- "#E69F00"; green <- "#009E73"; purple <- "#7B2CBF"
+  red <- "#D62728"; gray <- "#7F7F7F"; guides <- "#6B7280"
+  yrcols <- c(blue,"#D55E00",green)
+  types <- c("solid","16","63")
+  keys <- read_src("B_overlap.csv")
+  if (is_official) stopifnot(setequal(keys$marker[keys$recurrent], lead$marker), sum(keys$recurrent) == 3L)
+  genes <- c("TMK1 (4B)","TMK1 (4D)","SPS1","bHLH089")
+  stopifnot(setequal(genes,cg$locus),setequal(genes,gs$locus))
+  lw <- function(mm)mm*96/25.4
+  ln <- function(x,y,u,v,col=border,w=.16,lt=1){
+   grid.segments(x,y,u,v,default.units="native",gp=gpar(col=col,lwd=lw(w),lty=lt,lineend="butt"))
+  }
+  tr <- function(x,y,col,w=.5,id=NULL){
+   grid.polyline(x,y,id=id,default.units="native",gp=gpar(col=col,lwd=lw(w),lineend="round",linejoin="round"))
+  }
+  box2 <- function(x,y,w,h,col=border,fill=NA,line=.16){
+   grid.rect(x+w/2,y+h/2,width=unit(w,"mm"),height=unit(h,"mm"),gp=gpar(col=col,fill=fill,lwd=lw(line)),default.units="native")
+  }
+  tx <- function(lab,x,y,size=8,adj=.5,col="black",face=1,rot=0){
+   grid.text(lab,x,y,just=c(adj,.5),rot=rot,default.units="native",
+     gp=gpar(fontfamily=font,fontface=face,fontsize=size,col=col))
+  }
+  dot <- function(x,y,r,fill,col=NA,width=.14){
+   grid.circle(x,y,r=unit(r,"mm"),default.units="native",gp=gpar(fill=fill,col=col,lwd=lw(width)))
+  }
+  letter <- function(k,y) tx(k,1.05,y,15.4,0)
+  band <- function(lab,x,y,w,h,sz=8.8){
+   box2(x,y,w,h,"#C9CED4",strip,.13);tx(lab,x+w/2,y+h/2+.03,sz)
+  }
+  axes <- function(x,y,w,h,xr,yr,xt,yt,xlab=xt,ylab=yt,drawx=TRUE,drawy=TRUE,
+                   xsize=8.0,ysize=8.5,gridx=xt,gridy=yt){
+   X <- function(a)x+w*(a-xr[1])/diff(xr)
+   Y <- function(a)y+h-h*(a-yr[1])/diff(yr)
+   ln(X(gridx),y,X(gridx),y+h,gridcol,.145)
+   ln(x,Y(gridy),x+w,Y(gridy),gridcol,.145)
+   finish <- function(){
+    box2(x,y,w,h,line=.18)
+    if(drawy){ln(x-.83,Y(yt),x,Y(yt),border,.17);tx(ylab,x-1.27,Y(yt),ysize,1)}
+    if(drawx){ln(X(xt),y+h,X(xt),y+h+.82,border,.17);tx(xlab,X(xt),y+h+2.9,xsize)}
+   }
+   list(x=X,y=Y,end=finish)
+  }
+  drawA <- function(){
+   letter("A",3.95)
+   w <- (span-3.2)/2
+   y <- 7.25; h <- 39.4
+   tx("Plant height (m)",3.65,y+h/2,11.35,rot=90)
+   for(i in 1:2){
+      year <- 2016+i
+      z <- ph[ph$year==year,]
+      xx <- as.matrix(z[,-(1:4)])
+      stopifnot(max(abs(rowMeans(xx)-z$mean_m))<1e-10)
+      x <- L+(w+3.2)*(i-1)
+      band(as.character(year),x,1.55,w,5.7,9.6)
+      a <- axes(x,y,w,h,c(-2,94),c(-.018,1.14),seq(0,90,15),seq(0,1,.2),
+           ylab=c("0","0.2","0.4","0.6","0.8","1.0"),drawy=i==1,xsize=8.9,ysize=9.05)
+      tr(rep(a$x(z$day),ncol(xx)),a$y(c(xx)),adjustcolor("#9CA3AF",.25),.145,
+         rep(seq_len(ncol(xx)),each=nrow(xx)))
+      tr(a$x(z$day),a$y(z$mean_m),blue,.56)
+      a$end()
+   }
+   tx("Time (days)",(L+R)/2,54.9,11.35)
+  }
+
+  drawB <- function(){
+   letter("B",58.25)
+   h <- 25.4; top <- 60.4; gap <- 1.7
+   ymid <- top+(3*h+2*gap)/2
+   mid <- (offset+maxbp/2)/sum(maxbp)
+   cut <- -log10(c(.05/3270,1/18583))
+   tx(expression(-log[10](italic(P))),3.7,ymid,11.5,rot=90)
+   for(i in 1:3){
+     year <- 2015+i
+     y <- top+(i-1)*(h+gap)
+     a <- axes(L,y,span,h,c(-.004,1.004),c(-.28, max(8.8, max(s$yy) + .45)),mid,c(0,2,4,6,8),
+        xlab=chr,drawx=i==3,xsize=7.25,ysize=7.85)
+     z <- s[s$year==year,]
+     dot(a$x(z$xx),a$y(z$yy),.25,z$col)
+     ln(L,a$y(cut),R,a$y(cut),c(red,gray),.28,"53")
+     tx(as.character(year),L+2.0,y+3.55,9.3,0)
+     if(i==1){
+       ypos <- y+3.55
+       box2(R-45.6,y+1,45.25,5.1,NA,"white")
+       ln(R-45.1,ypos,R-39.28,ypos,red,.28,"53")
+       tx("Bonferroni",R-38.4,ypos,8.15,0)
+       ln(R-23.2,ypos,R-17.38,ypos,gray,.28,"53")
+       tx("Suggestive",R-16.5,ypos,8.15,0)
+     }
+     for(t in c("4B","4D")){
+       q <- z[z$chr==paste0("chr",t) & z$marker%in%keys$marker[keys$recurrent],]
+       q <- q[q$marker %in% tmk, , drop = FALSE]
+       if (!nrow(q)) next
+       q <- q[order(q$p),]
+       x0 <- a$x(q$xx[1]); y0 <- a$y(q$yy[1])
+       left <- t=="4B";side <- if(left)-1 else 1
+       anchor <- x0+side*5.15
+       lvl <- min(y+5.0,y0-.9)
+       ln(anchor,lvl,x0,y0,guides,.18)
+       tx(paste0("TMK1 (",t,")"),anchor+side*.62,lvl,8.2,if(left)1 else 0)
+       dot(a$x(q$xx),a$y(q$yy),.53,ifelse(q$p<1/18583,red,"white"),red,.24)
+     }
+     a$end()
+   }
+   tx("Chromosome",(L+R)/2,top+3*h+2*gap+7.65,11.35)
+  }
+
+  drawCD <- function(){
+   top <- 158.2; labelH <- 5.6; codeH <- 5.55
+   y1 <- top+labelH+codeH; h1 <- 27.5; y2 <- y1+h1+2.8; h2 <- 26.5
+   letter("C",top+1.3);letter("D",y2-1.22)
+   tx("Plant height (m)",3.75,y1+h1/2-.55,9.6,rot=90)
+   tx("Genetic effect",3.75,y2+h2/2+.65,9.6,rot=90)
+   gap <- 2.35; w <- (span-gap*3)/4
+   for(i in 1:3){
+     lx <- (L+R)/2 + (i-2)*25 - 9.5
+     ln(lx,top-3.8,lx+8.1,top-3.8,yrcols[i],.65)
+     tx(as.character(2015+i),lx+9.6,top-3.8,9.05,0)
+   }
+   for(j in 1:4){
+      gene <- genes[j]
+      x <- L+(j-1)*(w+gap)
+      band(gene,x,top,w,labelH,9.05)
+      z <- cg[cg$locus==gene,]
+      doses <- sort(unique(z$dose))
+      for(k in seq_along(doses)){
+         code <- doses[k]
+         lab <- unique(z$genotype[z$dose==code])
+         stopifnot(length(lab)==1L)
+         xk <- x+w/2+(k-(length(doses)+1)/2)*12.65
+         ky <- top+labelH+codeH/2
+         ln(xk-5.45,ky,xk+.2,ky,"#222222",.34,types[code+1])
+         tx(lab,xk+1.05,ky,7.45,0)
+      }
+      a <- axes(x,y1,w,h1,c(-4,108),c(-.026,1.096),c(0,50,100),seq(0,1,.2),
+          ylab=c("0","0.2","0.4","0.6","0.8","1.0"),drawy=j==1,drawx=FALSE,ysize=8.1)
+      for(i in 1:3){
+         for(k in doses){
+           u <- z[z$year==2015+i & z$dose==k,]
+           stopifnot(nrow(u)==c(22,18,29)[i])
+           grid.lines(a$x(u$day),a$y(u$fit_m),default.units="native",
+              gp=gpar(col=yrcols[i],lwd=lw(if(k==1).32 else .405),lty=types[k+1],lineend=if(k==1)"round" else "butt",linejoin="round"))
+         }
+      }
+      a$end()
+      b <- axes(x,y2,w,h2,c(-4,108),c(-.00145, max(.03565, 1.04 * max(gs$genetic_sd_m))),c(0,50,100),c(0,.01,.02,.03),
+             ylab=c("0","0.01","0.02","0.03"),drawy=j==1,xsize=8.45,ysize=8.1)
+      ln(x,b$y(0),x+w,b$y(0),"#9CA3AF",.2,"42")
+      for(i in 1:3){
+         u <- gs[gs$locus==gene & gs$year==2015+i,]
+         tr(b$x(u$day),b$y(u$genetic_sd_m),yrcols[i],.59)
+      }
+      b$end()
+   }
+   tx("Time (days)",(L+R)/2,y2+h2+7.6,11.35)
+  }
+  draw_fresh4 <- function() {
+    obs <- read.delim(file.path(dat, "phenotype_height_FPWW012_matrix.tsv.gz"), check.names = FALSE)
+    info <- read_src("methods.csv")
+    scan <- read.delim(file.path(dat, "height_2016.tsv.gz"))
+    cairo_pdf(file.path(figure_dir, "Figure4.pdf"), width = W / 25.4,
+              height = 220 / 25.4, family = font, bg = "white")
+    on.exit(dev.off())
+    grid.newpage()
+    pushViewport(viewport(width = unit(W, "mm"), height = unit(220, "mm"),
+                          xscale = c(0, W), yscale = c(220, 0), gp = gpar(fontfamily = font)))
+    letter("A", 5)
+    mat <- as.matrix(obs[, -(1:2)])
+    a <- axes(L, 7, 75, 45, c(-3, 105), c(.06, max(mat) * 1.03),
+              seq(0, 100, 25), seq(.2, 1.3, .2))
+    tr(rep(a$x(obs$day), ncol(mat)), a$y(c(mat)), adjustcolor("#9CA3AF", .25), .145,
+       rep(seq_len(ncol(mat)), each = nrow(mat)))
+    tr(a$x(obs$day), a$y(rowMeans(mat)), blue, .56)
+    a$end()
+    tx("Time (days)", L + 37.5, 61, 10.4)
+    tx("Plant height (m)", 4.2, 29.5, 10.4, rot = 90)
+
+    tx("B", 94, 5, 15.4, 0)
+    y <- -log10(sort(scan$mix))
+    x <- -log10((seq_along(y) - .5)/length(y))
+    ymax <- max(5.6, ceiling(max(y) + .1))
+    b <- axes(106, 7, R - 106, 45, c(-.2, 4.8), c(-.2, ymax), 0:4, 0:floor(ymax))
+    ln(b$x(0), b$y(0), b$x(4.8), b$y(4.8), border, .23, "43")
+    dot(b$x(x), b$y(y), .36, adjustcolor(blue, .78))
+    tx(sprintf("mixFunMap (\u03bb = %.3f)", info$lambda[1]), 109, 10.5, 9, 0)
+    b$end()
+    tx(expression(Expected~-log[10](italic(P))), (R + 106) / 2, 61, 10.4)
+    tx(expression(Observed~-log[10](italic(P))), 96, 29.5, 10.4, rot = 90)
+
+    letter("C", 66)
+    z <- s[s$year == 2016, ]
+    mid <- (offset + maxbp / 2) / sum(maxbp)
+    cmax <- max(7, ceiling(max(z$yy)) + 1.5)
+    a <- axes(L, 69, span, 53, c(-.004, 1.004), c(-.28, cmax), mid, seq(0, cmax, 2),
+              xlab = chr, xsize = 7.25)
+    dot(a$x(z$xx), a$y(z$yy), .26, z$col)
+    ln(L, a$y(-log10(c(significant, suggestive))), R, a$y(-log10(c(significant, suggestive))),
+       c(red, gray), .28, "53")
+    ln(c(R - 50, R - 25), 66, c(R - 44, R - 19), 66, c(red, gray), .3, "53")
+    tx("Bonferroni", R - 43, 66, 8.5, 0)
+    tx("Suggestive", R - 18, 66, 8.5, 0)
+    hits <- z[match(focal, z$marker), ]
+    for (i in 1:4) {
+      xx <- a$x(hits$xx[i])
+      yy <- a$y(hits$yy[i])
+      side <- c(-1, 1, -1, 1)[i]
+      ln(xx, yy, xx + 4 * side, yy - 6, guides, .2)
+      tx(loci[i], xx + 4.5 * side, yy - 6, 8.1, if (side > 0) 0 else 1)
+      dot(xx, yy, .56, red)
+    }
+    a$end()
+    tx("Chromosome", (L + R) / 2, 130.5, 10.4)
+    tx(expression(-log[10](italic(P))), 4.2, 95.5, 10.4, rot = 90)
+
+    letter("D", 135)
+    letter("E", 175)
+    gap <- 2.35
+    w <- (span - 3 * gap) / 4
+    for (i in 1:4) {
+      z <- cg[cg$year == 2016 & cg$marker == focal[i], ]
+      x0 <- L + (w + gap) * (i - 1)
+      band(loci[i], x0, 135, w, 5.5, 9.2)
+      a <- axes(x0, 140.5, w, 31, c(-3, 128), c(.13, 1.17), c(0, 50, 100),
+                seq(.2, 1, .2), drawx = FALSE, drawy = i == 1)
+      ends <- z[z$day == max(z$day), ]
+      ends <- ends[order(ends$fit_m), ]
+      lab <- ends$fit_m
+      for (j in seq_along(lab)[-1]) lab[j] <- max(lab[j], lab[j - 1] + .108)
+      lab <- lab - max(0, max(lab) - 1.1)
+      for (j in seq_along(lab)) {
+        u <- z[z$dose == ends$dose[j], ]
+        col <- c(blue, amber, green)[ends$dose[j] + 1]
+        tr(a$x(u$day), a$y(u$fit_m), col, .54)
+        tx(ends$genotype[j], a$x(105), a$y(lab[j]), 7.4, 0, col = col)
+      }
+      a$end()
+      u <- gs[gs$year == 2016 & gs$marker == focal[i], ]
+      upper <- max(.032, max(gs$genetic_sd_m) * 1.03)
+      b <- axes(x0, 173.5, w, 31, c(-3, 128), c(-.001, upper), c(0, 50, 100),
+                seq(0, upper, .01), drawy = i == 1)
+      tr(b$x(u$day), b$y(u$genetic_sd_m), purple, .54)
+      b$end()
+    }
+    tx("Plant height (m)", 4.2, 156, 9.5, rot = 90)
+    tx("Genetic effect", 4.2, 189, 9.5, rot = 90)
+    tx("Time (days)", (L + R) / 2, 214, 10.4)
+    popViewport()
+  }
+  if (!is_official) draw_fresh4()
+  cairo_pdf(file.path(figure_dir, "FigureS5.pdf"), width = W/25.4, height = H/25.4,
+            family = font, bg = "white", fallback_resolution = 600)
+  on.exit(dev.off())
+  grid.newpage()
+  pushViewport(viewport(width = unit(W,"mm"), height = unit(H,"mm"),
+                        xscale = c(0,W), yscale = c(H,0), gp = gpar(fontfamily = font)))
+  drawA()
+  drawB()
+  drawCD()
+  popViewport()
+}
+
+if (mode != "check") {
+  if (!capabilities("cairo")) stop("Cairo PDF support is required.")
+  if (is_official && !requireNamespace("tiff", quietly = TRUE)) stop("Install tiff to redraw Figure 4.")
+  suppressPackageStartupMessages(library(grid))
+}
+if (mode == "full") run_height()
+check_results()
+if (mode != "check") {
+  plot_height_2016()
+  plot_height_years()
+  message("Figures 4, S5 and S6 written to ", figure_dir)
+}
