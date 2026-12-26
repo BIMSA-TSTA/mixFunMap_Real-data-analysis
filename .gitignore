@@ -1,0 +1,8 @@
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.DS_Store
+Rplots.pdf
+/results/*/redrawn/
+/results/rerun/

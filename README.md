@@ -1,5 +1,7 @@
 # mixFunMap reproduction scripts
 
+R scripts, analysis inputs and archived results for the simulation study and three crop analyses in the mixFunMap manuscript.
+
 ## Directory layout
 
 ```text
@@ -35,22 +37,26 @@ New PDFs go to `results/<name>/redrawn/`. Append any of the following options to
 | `plot --rerun` | Redraw figures from the completed rerun. |
 | `--out=DIR` | Choose another destination for the figures. |
 
-Keep all four scripts together. The scripts locate `inputs/` and `results/` relative to their own location. A relative `--out` path starts at the working directory. Figure S4 uses the archived measurements.
+Keep all four scripts together. The scripts locate `inputs/` and `results/` relative to their own location. A relative `--out` path starts at the working directory.
+
+Figures 4 and 6 are drawn from the numerical results in `results/wheat_height/` and `results/wheat_canopy_cover/`. Figure S4 uses the archived timing and memory measurements.
 
 ## Requirements
 
 Use R 4.4 or later with Cairo graphics and Arial. Install the plotting packages in R.
 
 ```r
-install.packages(c("data.table", "ggplot2", "patchwork", "scales", "ragg", "tiff"))
+install.packages(c("data.table", "ggplot2", "patchwork", "scales"))
 ```
+
+Install `ragg` for optional PNG or TIFF exports of the simulation figures.
 
 For `full` mode, install GEMMA 0.98.5 and a C++17 toolchain. On Windows, use WSL for GEMMA and the matching Rtools version for R. Set `GEMMA_PATH` if GEMMA is outside PATH. For WSL, use a Linux executable path and set `GEMMA_WSL_DISTRO` if necessary.
 
 Install [mixFunMap 0.1.1](https://github.com/BIMSA-TSTA/mixFunMap/tree/v0.1.1) and the additional packages in a fresh R session.
 
 ```r
-install.packages(c("remotes", "GMMAT", "processx", "ggrepel"))
+install.packages(c("remotes", "GMMAT", "processx"))
 remotes::install_github("BIMSA-TSTA/mixFunMap", ref = "v0.1.1", upgrade = "never")
 stopifnot(as.character(packageVersion("mixFunMap")) == "0.1.1")
 ```

@@ -248,7 +248,6 @@ check_archive <- function(z, info) {
             identical(top$markers, names(markers)), identical(z$marker, d$map$marker),
             identical(z$mapped, d$map$mapped & d$map$chr %in% chromosomes),
             all(file.exists(file.path(results_dir, "figures", c("Figure6.pdf","FigureS8.pdf")))),
-            file.exists(file.path(dat, "canopy_original.tif")),
             sum(z$tp == 1) == 12880L, sum(z$pg == 1) == 8695L,
             all(info$sig == c(12, 345, 0, 0, 0, 0)),
             all(round(info$lambda[c(1,2,4,6)], 3) == c(.907, 1.250, .948, .865)))
@@ -295,8 +294,6 @@ for (i in seq_len(nrow(info))) {
 fm_limit <- max(20, 5 * (floor(-log10(info$min_p[2])/5) + 1))
 other_limit <- max(7, floor(-log10(min(info$min_p[3:6]))) + 1)
 F6W <- 5000; F6H <- 6095; px <- 4
-tile <- c(left=2719,top=276,right=4940,bottom=1617)
-tw <- unname(tile[3]-tile[1]); th <- unname(tile[4]-tile[2])
 cols <- c("#0065AD","#D55E00","#008969","#8450AB","#60544A","#C93270")
 marks <- c(16L,17L,15L,23L,4L,25L)
 ordered <- setNames(lapply(info$method,function(m) {
@@ -323,9 +320,9 @@ qq <- function(scale) {
  }
  left <- 2856.5/px; right <- 4916/px; top <- 291.5/px; bottom <- 1583.5/px
  X <- function(v)(2948.4+410.53*v)/px
- Y <- function(v)bottom-(bottom-top)*(.045+v*.91/8)
- frame(tile[1]/px,tile[2]/px,tw/px,th/px,fill="white")
- yt <- seq(0,8,2)
+ ceiling_y <- max(8, 4 * ceiling(max(ordered$mix$y) / 4))
+ Y <- function(v)bottom-(bottom-top)*(.045+v*.91/ceiling_y)
+ yt <- seq(0,ceiling_y,length.out=5)
  seg(left,Y(yt),right,Y(yt))
  seg(X(0:4),top,X(0:4),bottom)
  seg(X(0),Y(0),right,Y((4916-2948.4)/410.53),"#333333",1.75,"43")
@@ -340,21 +337,6 @@ qq <- function(scale) {
  seg(left-5.1,Y(yt),left,Y(yt),"#383838",1.19)
  txt(left-10,Y(yt),as.character(yt),23.7,align=1)
  seg(X(0:4),bottom,X(0:4),bottom+5,"#383838",1.19)
-}
-
-draw6 <- function(original,interpolate=TRUE) {
- grid.newpage()
- grid.raster(original,x=.5,y=.5,width=unit(1,"npc"),height=unit(1,"npc"),interpolate=interpolate)
- pushViewport(viewport(xscale=c(0,F6W)/px,yscale=c(F6H,0)/px))
- qq(dev.size("in")[1]*72*px/F6W)
- popViewport()
-}
-
-template <- function() {
- base <- tiff::readTIFF(file.path(dat,"canopy_original.tif"),native=TRUE)
- stopifnot(all(dim(base)==c(F6H,F6W)))
- for(row in tile[2]:(tile[4]-1)) base[row*F6W+seq.int(tile[1]+1,tile[3])] <- -1L
- base
 }
 
 draw8a <- function(){
@@ -525,119 +507,198 @@ draw8 <- function(){
  popViewport()
 }
 
-draw_new_figure6 <- function() {
-  suppressPackageStartupMessages(library(ggplot2))
-  suppressPackageStartupMessages(library(patchwork))
-  tab <- read.delim(file.path(results_dir, pheno_file), check.names = FALSE)
-  fitted <- read.delim(file.path(results_dir, "lop_population_mean_fit.tsv"))
+draw6 <- function() {
+  ph <- read.delim(file.path(results_dir, pheno_file), check.names = FALSE)
+  obs <- as.matrix(ph[, -(1:2)])
+  fit <- read.delim(file.path(results_dir, "lop_population_mean_fit.tsv"))
   bic <- read.delim(file.path(results_dir, "lop_degree_selection.tsv"))
-  selected <- bic[bic$selected, ]
-  records <- data.frame(day = tab$day, value = as.vector(as.matrix(tab[, -(1:2)])),
-                        line = rep(seq_len(ncol(tab)-2L), each = nrow(tab)))
-  style <- theme_bw(base_size = 10, base_family = font) +
-    theme(panel.grid.minor = element_blank(), panel.grid.major = element_line(
-            linewidth = .25, colour = "#E5E7EB"), axis.text = element_text(colour = "black"),
-          plot.tag = element_text(size = 15), legend.title = element_blank())
-  a <- ggplot(records, aes(day, value)) +
-    geom_line(aes(group = line), colour = "#9CA3AF", alpha = .25, linewidth = .22) +
-    geom_line(data = fitted, aes(y = fitted_lop), colour = "#0072B2", linewidth = .85) +
-    labs(x = "Days after sowing", y = "Canopy cover", tag = "A") + style
-  inset <- ggplot(bic, aes(degree, BIC)) +
-    geom_vline(xintercept = selected$degree, colour = "#D62728", linetype = 2, linewidth = .3) +
-    geom_line(linewidth = .4) + geom_point(size = 1) +
-    geom_point(data = selected, colour = "#D62728", size = 1.6) +
-    scale_x_continuous(breaks = bic$degree) + labs(x = NULL) + theme_bw(base_size = 7) +
-    theme(panel.grid = element_blank(), axis.text.y = element_blank(),
-          axis.ticks.y = element_blank(), plot.margin = margin(2, 2, 2, 2))
-  a <- a + inset_element(inset, .02, .55, .39, .98)
-  b <- ggplot(as.data.frame(ordered$mix), aes(x, y)) +
-    geom_abline(slope = 1, intercept = 0, linetype = "dashed", linewidth = .35) +
-    geom_point(colour = cols[1], size = .6, alpha = .78) +
-    annotate("text", x = .08, y = Inf, hjust = 0, vjust = 1.5, size = 3.1,
-             label = sprintf("mixFunMap (\u03bb = %.3f)", info$lambda[1])) +
-    labs(x = expression(Expected~-log[10](italic(P))),
-         y = expression(Observed~-log[10](italic(P))), tag = "B") + style
-
-  genome <- z[z$mapped, ]
-  spans <- as.numeric(tapply(genome$pos, genome$chr, max)[chromosomes])
-  offsets <- c(0, cumsum(head(spans, -1)))
-  genome$x <- genome$pos + offsets[match(genome$chr, chromosomes)]
-  genome$y <- -log10(genome$mix)
   ann <- read.csv(file.path(results_dir, "region_annotation.csv"))
-  labels <- c(TraesCS5B02G430100 = "AO2", TraesCS2B02G414300 = "FRO2",
-              TraesCS6B02G052900 = "SKIP4", TraesCS3A02G453200 = "ATG18a",
-              TraesCS1B02G457600 = "SLP2", TraesCS1A02G311900 = "bZIP23",
-              TraesCS1B02G129200 = "AIG1", TraesCS1B02G307500 = "SNX2B",
-              TraesCS2A02G098100 = "CaM1", TraesCS5B02G257300 = "WRKY2",
-              TraesCS2D02G355200 = "DAO5")
-  ann$label <- ifelse(ann$gene %in% names(labels), labels[ann$gene], ann$gene)
-  locus <- match(ann$top_marker, genome$marker)
-  ann$x <- genome$x[locus]
-  ann$y <- genome$y[locus]
-  ann <- ann[ann$y > -log10(thresholds[2]), , drop = FALSE]
-  lim <- data.frame(y = -log10(thresholds), threshold = names(thresholds))
-  cplot <- ggplot(genome, aes(x, y)) +
-    geom_point(colour = unname(subcols[substring(genome$chr, 5)]), size = .45) +
-    geom_hline(data = lim, aes(yintercept = y, colour = threshold), linetype = 2) +
-    scale_colour_manual(values = c(Bonferroni = "#D62728", Suggestive = "#7F7F7F")) +
-    geom_point(data = ann, colour = "#D62728", size = 1.2) +
-    ggrepel::geom_text_repel(data = ann, aes(label = label), seed = 42, size = 2.45,
-                            nudge_y = pmax(.5, 5.7 + (rank(ann$x) %% 4) * .77 - ann$y),
-                            box.padding = .25, min.segment.length = 0, max.overlaps = Inf,
-                            segment.size = .22, segment.colour = "#808897",
-                            max.time = Inf, max.iter = 10000) +
-    scale_x_continuous(breaks = offsets + spans / 2, labels = substring(chromosomes, 4),
-                       expand = expansion(mult = .01)) +
-    scale_y_continuous(expand = expansion(mult = c(.02, .27))) +
-    labs(x = "Chromosome", y = expression(-log[10](italic(P))), tag = "C") +
-    style + theme(axis.text.x = element_text(size = 7.5), legend.position = "inside",
-                  legend.position.inside = c(.8, .95), legend.direction = "horizontal",
-                  legend.text = element_text(size = 8), legend.background = element_blank())
+  effects <- readRDS(file.path(results_dir, curve_file))
+  means <- effects$genotype_curves$curves
+  sd <- effects$genetic_sd$curve
+  stopifnot(identical(ph$day, fit$day), ncol(obs) == 307L, nrow(obs) == 39L,
+            identical(effects$markers, names(markers)), sum(bic$selected) == 1L,
+            bic$selected[which.min(bic$BIC)], all(is.finite(obs)))
 
-  top <- readRDS(file.path(results_dir, curve_file))
-  curves <- top$genotype_curves$curves
-  sd <- top$genetic_sd$curve
-  facet_label <- function(x) factor(markers[x], levels = unname(markers))
-  curves$locus <- facet_label(curves$marker)
-  sd$locus <- facet_label(sd$marker)
+  grid.newpage()
+  pushViewport(viewport(xscale = c(0, F6W), yscale = c(F6H, 0)))
+  on.exit(popViewport())
+  scale <- dev.size("in")[1] * 72 / F6W
+  stroke <- function(width) width * scale * 96 / 72
+  text6 <- function(x, y, label, size, rot = 0, h = .5, col = "black", face = 1) {
+    grid.text(label, x, y, rot = rot, hjust = h, vjust = .5, default.units = "native",
+              gp = gpar(fontfamily = font, fontsize = size * scale, col = col, fontface = face))
+  }
+  line6 <- function(x, y, x1, y1, col = "#E5E7EB", width = 4.8, style = 1) {
+    grid.segments(x, y, x1, y1, default.units = "native",
+                  gp = gpar(col = col, lwd = stroke(width), lty = style, lineend = "butt"))
+  }
+  curve6 <- function(x, y, col, width, n = length(x)) {
+    grid.polyline(x, y, id.lengths = rep(n, length(y) / n), default.units = "native",
+                  gp = gpar(col = col, lwd = stroke(width), lineend = "butt", linejoin = "round"))
+  }
+  box6 <- function(l, t, r, b, width = 7.5, frame = "#333333", fill = NA) {
+    grid.rect((l + r) / 2, (t + b) / 2, r - l, b - t, default.units = "native",
+              gp = gpar(col = frame, fill = fill, lwd = stroke(width)))
+  }
+  point6 <- function(x, y, r, fill) {
+    grid.circle(x, y, r = unit(r * scale, "bigpts"), default.units = "native",
+                gp = gpar(col = NA, fill = fill))
+  }
+  ticks6 <- function(left, bottom, xt, yt, xl, yl, sx, sy, xpad = 25, ypad = 41) {
+    if (length(xt)) {
+      line6(xt, bottom, xt, bottom + 20, "#333333", 7.4)
+      text6(xt, bottom + .55 * sx + xpad, xl, sx)
+    }
+    if (length(yt)) {
+      line6(left - 20, yt, left, yt, "#333333", 7.4)
+      text6(left - ypad, yt - 1, yl, sy, h = 1)
+    }
+  }
+  project <- function(v, low, high, padding = .05) {
+    limits <- range(v) + c(-1, 1) * padding * diff(range(v))
+    function(x) low + (high - low) * (x - limits[1]) / diff(limits)
+  }
+
+  text6(192, 247, "A", 174)
+  time <- project(ph$day, 520, 2552)
+  ycover <- project(range(obs, fit$fitted_lop, 0), 1577.3, 285.5)
+  tx <- c(0, 100, 200)
+  ty <- seq(0, 1, .25)
+  line6(time(tx), 288, time(tx), 1576.5)
+  line6(522, ycover(ty), 2550, ycover(ty))
+  line6(522, ycover(0), 2550, ycover(0), "#9CA3AF", 8.1, "44")
+  curve6(rep(time(ph$day), ncol(obs)), ycover(as.vector(obs)),
+         adjustcolor("#9CA3AF", alpha.f = .25), 5.05, nrow(obs))
+  curve6(time(fit$day), ycover(fit$fitted_lop), "#0072B2", 18.25)
+  box6(522, 288, 2550, 1576.5, 4.2)
+  ticks6(522, 1576.5, time(tx), ycover(ty), tx, sprintf("%.2f", ty), 104, 104)
+  text6(176, 946, "Canopy cover", 124, 90)
+  text6(1806, 1778, "Days after sowing", 124)
+
+  deg <- project(bic$degree, 685.5, 1295)
+  score <- project(bic$BIC, 776.5, 331)
+  bx <- deg(bic$degree)
+  by <- score(bic$BIC)
+  best <- which(bic$selected)
+  box6(562, 313, 1329, 905, 3, "#9CA3AF", "white")
+  line6(bx[best], 775.5, bx[best], 332.5, "#D62728", 7.1, "44")
+  curve6(bx, by, "#374151", 10.1)
+  point6(bx, by, 16.5, "#374151")
+  point6(bx[best], by[best], 22.5, "#D62728")
+  box6(687, 332.5, 1293, 775.5, 3.2)
+  line6(bx, 775.5, bx, 792, "#333333", 6)
+  text6(bx, 834, bic$degree, 66)
+  text6(611, 553, "BIC", 76, 90)
+
+  text6(2718, 193, "B", 174)
+  text6(2948.4 + 410.53 * (0:4), 1659, 0:4, 96)
+  text6(3945, 1779, expression(Expected~symbol("-")*"log("*italic(p)*")"), 123)
+  text6(2659, 947, expression(Observed~symbol("-")*"log("*italic(p)*")"), 123, 90)
+  pushViewport(viewport(xscale = c(0,F6W) / px, yscale = c(F6H,0) / px))
+  qq(scale * px)
+  popViewport()
+
+  text6(182, 1882, "C", 174)
+  starts <- c(0, cumsum(head(chrlen, -1L)))
+  pos <- starts[ix] + zz$pos
+  lp <- -log10(zz$mix)
+  genome <- project(pos, 500.5, 4959, .005)
+  significance <- project(c(0, max(lp, thr) * 1.35), 3633.5, 1907)
+  centers <- genome(starts + chrlen / 2)
+  breaks <- seq(0, max(lp, thr) * 1.35 * 1.05, by = 2.5)
+  line6(centers, 1907, centers, 3633.5)
+  line6(500.5, significance(breaks), 4959, significance(breaks))
+  point6(genome(pos), significance(lp), 10.32, ptcol)
+  threshold_col <- c("#D62728", "#7F7F7F")
+  line6(500.5, significance(thr), 4959, significance(thr), threshold_col, 9.835, "44")
+
+  labels <- data.frame(
+    gene = c("1A02G311900", "1A02G425000", "1B02G129200", "1B02G307500", "1B02G457600",
+             "2A02G098100", "2B02G041600", "2B02G414300", "2B02G514900", "2D02G355200",
+             "3A02G453200", "3B02G149200", "4B02G029300", "5A02G015600", "5A02G428800",
+             "5B02G257300", "5B02G430100", "6A02G123800", "6B02G052900", "7B02G316600"),
+    name = c("bZIP23", "", "AIG1", "SNX2B", "SLP2", "CaM1", "", "FRO2", "", "DAO5",
+             "ATG18a", "", "", "", "", "WRKY2", "AO2", "", "SKIP4", ""),
+    dx = c(-15,224,16,122,152,405,-215,-159,-210,191,-199,237,443,-215,-113,119,-136,225,166,-148),
+    dy = c(53,292,-92,210,-67,142,-79,-75,64,78,-73,243,227,-79,88,-64,57,-82,68,172),
+    lead_x = c(0,211,15,117,95,291,-85,-104,-31,132,-45,214,45,-85,-72,49,-77,92,89,-134),
+    lead_y = c(0,241,-49,159,-24,129,-36,-31,12,26,-50,191,213,-36,36,-21,5,-39,17,120)
+  )
+  hit <- match(ann$top_marker, zz$marker)
+  offset <- labels[match(ann$gene, paste0("TraesCS", labels$gene)), ]
+  stopifnot(!anyNA(hit), !anyNA(offset), !anyDuplicated(hit))
+  keep <- lp[hit] > thr[2]
+  ax <- genome(pos[hit[keep]])
+  ay <- significance(lp[hit[keep]])
+  layout <- offset[keep, ]
+  if (length(ax)) {
+    line6(ax, ay, ax + layout$lead_x, ay + layout$lead_y, "#6B7280", 4.9)
+    point6(ax, ay, 17.2, "#D62728")
+    text6(ax + layout$dx, ay + layout$dy - 5,
+          ifelse(nzchar(layout$name), layout$name, ann$gene[keep]), 73.5, col = "#111111")
+  }
+  box6(500.5, 1907, 4959, 3633.5)
+  ticks6(500.5, 3633.5, centers, significance(breaks), substring(chromosomes, 4),
+         sprintf("%.1f", breaks), 64.5, 101.5, xpad = 29.5, ypad = 37.5)
+  text6(217, 2662, expression(symbol("-")*"log("*italic(p)*")"), 123, 90)
+  text6(2664, 3829, "Chromosome", 124)
+  box6(3543, 1962, 4948, 2140, frame = NA, fill = "white")
+  line6(c(3595,4237), 2035, c(3750,4392), 2035, threshold_col, 11.1, "44")
+  text6(c(3990,4646), 2034, names(thresholds), 82)
+
+  text6(224, 4015, "D", 174)
+  text6(237, 4875, "E", 174)
+  text6(340, 4452, "Canopy cover", 111, 90)
+  text6(340, 5419, "Genetic effect", 111, 90)
+  text6(2516, 5954, "Days after sowing", 124)
+  line_cols <- c("#0072B2", "#E69F00", "#009E73")
   bases <- list(c("CC","CA","AA"), c("AA","AG","GG"),
                 c("AA","AG","GG"), c("GG","GT","TT"))
-  curves$allele <- mapply(function(m, g) bases[[match(m, names(markers))]][as.integer(g)+1L],
-                          curves$marker, curves$genotype)
-  edges <- curves[curves$index == max(curves$index), ]
-  edges$label_y <- .04 + .065 * (ave(edges$genotype, edges$marker, FUN = rank) - 1)
-  d <- ggplot(curves, aes(index, fitted, colour = factor(genotype))) +
-    geom_line(linewidth = .75) + facet_wrap(~locus, nrow = 1) +
-    geom_text(data = edges, aes(y = label_y, label = allele), hjust = -.35,
-              fontface = "bold", size = 2.6) +
-    scale_colour_manual(values = c("0" = "#0072B2", "1" = "#E69F00", "2" = "#009E73")) +
-    scale_x_continuous(limits = c(0, 300), breaks = seq(0, 300, 100)) +
-    labs(x = NULL, y = "Canopy cover", tag = "D") + style +
-    theme(legend.position = "none", axis.text.x = element_blank(), axis.ticks.x = element_blank())
-  e <- ggplot(sd, aes(index, genetic_sd)) +
-    geom_hline(yintercept = 0, linetype = 2, colour = "#9CA3AF", linewidth = .3) +
-    geom_line(colour = "#7B2CBF", linewidth = .75) + facet_wrap(~locus, nrow = 1) +
-    scale_x_continuous(limits = c(0, 300), breaks = seq(0, 300, 100)) +
-    labs(x = "Days after sowing", y = "Genetic effect", tag = "E") + style +
-    theme(strip.text = element_blank(), axis.text.x = element_text(size = 7.5))
-  page <- wrap_plots(a, b, cplot, d, e, design = "AB\nCC\nDD\nEE",
-                     heights = c(1, 1.45, .69, .69))
-  ggsave(file.path(figure_dir, "Figure6.pdf"), page, width = 8.35, height = 10.6,
-         units = "in", device = cairo_pdf, family = font, bg = "white")
+  ymax <- max(means$index)
+  dy <- project(means$fitted, 4893, 4098)
+  ey <- project(c(0, sd$genetic_sd), 5724, 4930)
+  tx <- seq(0, 300, 100)
+  yt <- seq(0, .6, .2)
+  st <- seq(0, .03, .01)
+  for (j in seq_along(markers)) {
+    l <- 687.5 + (j - 1) * 1046.1
+    r <- l + 1006.9
+    day <- function(x) l + (r - l + 3) * (.01 + x / (1.06 * ymax)) / 1.25 - 1.9
+    line6(day(tx), 4099.5, day(tx), 4891.5)
+    line6(day(tx), 4930.5, day(tx), 5723.5)
+    line6(l, dy(yt), r, dy(yt))
+    line6(l, ey(st), r, ey(st))
+    line6(l, ey(0), r, ey(0), "#9CA3AF", 6.55, "44")
+    d <- means[means$marker == names(markers)[j], ]
+    e <- sd[sd$marker == names(markers)[j], ]
+    levels <- sort(unique(d$genotype))
+    stopifnot(nrow(e) == nrow(ph), all(levels %in% 0:2))
+    for (g in levels) {
+      u <- d[d$genotype == g, ]
+      curve6(day(u$index), dy(u$fitted), line_cols[g + 1], 16.85)
+    }
+    label_y <- min(means$fitted) + diff(range(means$fitted)) * (.04 + .075 * (seq_along(levels) - 1))
+    text6(day(1.06 * ymax), dy(label_y) - 3, bases[[j]][levels+1], 69.8, h = 0,
+          col = line_cols[levels+1], face = 2)
+    curve6(day(e$index), ey(e$genetic_sd), "#7B2CBF", 17.0)
+    box6(l, 4099.5, r, 4891.5)
+    box6(l, 4930.5, r, 5723.5)
+    box6(l, 4009.5, r, 4096.5, 4.3, "#D1D5DB", "#F3F4F6")
+    text6((l+r)/2, 4052, markers[j], 78.8)
+    ticks6(l, 5723.5, day(tx), NULL, tx, NULL, 96.4, 96.4, xpad = 20.5)
+  }
+  ticks6(687.5, 4891.5, NULL, dy(yt), NULL, sprintf("%.1f", yt), 96.4, 96.4, ypad = 35.5)
+  ticks6(687.5, 5723.5, NULL, ey(st), NULL, sprintf("%.2f", st), 96.4, 96.4, ypad = 35.5)
 }
 
 if (mode == "check") {
   check_archive(z, info)
 } else {
-  if (is_official) {
-    base <- template()
-    cairo_pdf(file.path(figure_dir, "Figure6.pdf"), width = 183/25.4,
-              height = 183*F6H/F6W/25.4, family = font, bg = "white",
-              fallback_resolution = 600)
-    tryCatch(draw6(base), finally = dev.off())
-  } else {
-    draw_new_figure6()
-  }
+  cairo_pdf(file.path(figure_dir, "Figure6.pdf"), width = 183/25.4,
+            height = 183*F6H/F6W/25.4, family = font, bg = "white",
+            fallback_resolution = 600)
+  tryCatch(draw6(), finally = dev.off())
   cairo_pdf(file.path(figure_dir, "FigureS8.pdf"), width = cw/25.4, height = ch/25.4,
             family = font, bg = "white", fallback_resolution = 600)
   tryCatch(draw8(), finally = dev.off())

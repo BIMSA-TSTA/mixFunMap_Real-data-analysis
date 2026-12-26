@@ -382,8 +382,7 @@ check_results <- function() {
   ref <- read.delim(file.path(scans, "three_method_results.tsv.gz"))
   stopifnot(all(ref$valid), identical(panels[[1]]$map$marker, z$marker),
             all(info$sig == c(3, 2685, 0, 0, 0, 1)),
-            all(info$suggestive_only == c(12, 594, 1, 3, 0, 4)),
-            file.exists(file.path(dat, "wheat_original.tif")))
+            all(info$suggestive_only == c(12, 594, 1, 3, 0, 4)))
   for (i in 1:3) {
     r <- ref[ref$method == c("mixfunmap", "ordinary_funmap", "minp")[i], ]
     stopifnot(identical(z$marker, r$marker), max(abs(z[[info$method[i]]] - r$pval)) < 1e-12)
@@ -412,8 +411,7 @@ check_results <- function() {
   stopifnot(nrow(hits) == 17L, setequal(hits$marker[hits$recurrent], tmk),
             nrow(read_src("B_TMK1.csv")) == 9L,
             nrow(read_src("C_genotype_means_m.csv")) == 690L,
-            nrow(read_src("D_genetic_sd_m.csv")) == 276L,
-            all(file.exists(file.path(results_dir, "figures", c("Figure4.pdf", "FigureS5.pdf", "FigureS6.pdf")))))
+            nrow(read_src("D_genetic_sd_m.csv")) == 276L)
   message("Checks passed.")
 }
 
@@ -450,9 +448,10 @@ plot_height_2016 <- function() {
    }
    left <- 3102/px; right <- 5292/px; top <- 366/px; bottom <- 1739/px
    X <- function(v)(3199.5+436.45*v)/px
-   Y <- function(v)bottom-(bottom-top)*(.045+v*.91/5.5)
+   ceiling_y <- max(5.5, max(ordered$mix$y))
+   Y <- function(v)bottom-(bottom-top)*(.045+v*.91/ceiling_y)
    frame(tile[1]/px,tile[2]/px,tw/px,th/px,fill="white")
-   yt <- 0:5
+   yt <- if (ceiling_y == 5.5) 0:5 else seq(0, ceiling_y, ceiling(ceiling_y/6))
    seg(left,Y(yt),right,Y(yt))
    seg(X(0:4),top,X(0:4),bottom)
    seg(X(0),Y(0),right,Y((5292-3199.5)/436.45),"#333333",1.75,"43")
@@ -468,22 +467,157 @@ plot_height_2016 <- function() {
    txt(left-10,Y(yt),as.character(yt),23.7,align=1)
    seg(X(0:4),bottom,X(0:4),bottom+5,"#383838",1.19)
   }
-  draw4 <- function(original=NULL,part=FALSE) {
-   grid.newpage()
-   w <- if(part)tw else F4W
-   h <- if(part)th else F4H
-   x <- if(part)tile[1] else 0
-   y <- if(part)tile[2] else 0
-   if(!is.null(original))grid.raster(original,x=.5,y=.5,width=unit(1,"npc"),height=unit(1,"npc"),interpolate=TRUE)
-   pushViewport(viewport(xscale=(x+c(0,w))/px,yscale=(y+c(h,0))/px))
-   qq(dev.size("in")[1]*72*px/w)
-   popViewport()
-  }
-  template <- function() {
-   base <- tiff::readTIFF(file.path(dat,"wheat_original.tif"),native=TRUE)
-   stopifnot(all(dim(base)==c(F4H,F4W)))
-   for(row in tile[2]:(tile[4]-1)) base[row*F4W+seq.int(tile[1]+1,tile[3])] <- -1L
-   base
+  draw4 <- function() {
+    obs <- read.delim(file.path(dat, "phenotype_height_FPWW012_matrix.tsv.gz"), check.names = FALSE)
+    height <- as.matrix(obs[, -(1:2)])
+    g <- read_src("C_genotype_means_m.csv")
+    g <- g[g$year == 2016, ]
+    sd <- read_src("D_genetic_sd_m.csv")
+    sd <- sd[sd$year == 2016, ]
+    thresholds <- readRDS(file.path(scans, "thresholds.rds"))$thresholds
+    limits <- -log10(c(thresholds$meff_r2_0.2$threshold, thresholds$suggestive$threshold))
+    stopifnot(identical(dim(height), c(22L, 307L)), all(is.finite(height)),
+              setequal(g$marker, focal), setequal(sd$marker, focal),
+              all(is.finite(g$fit_m)), all(is.finite(sd$genetic_sd_m)))
+    cairo_pdf(file.path(figure_dir, "Figure4.pdf"), width = 183/25.4,
+              height = 183*F4H/F4W/25.4, family = font, bg = "white")
+    on.exit(dev.off())
+    grid.newpage()
+    pushViewport(viewport(xscale = c(0, F4W), yscale = c(F4H, 0)))
+    scale <- dev.size("in")[1] * 72 / F4W
+    lw <- function(width) width * scale * 96 / 72
+    txt <- function(x, y, label, size = 128, adj = .5, col = "black", face = 1, rot = 0) {
+      grid.text(label, x, y, default.units = "native", hjust = adj, vjust = .5, rot = rot,
+                gp = gpar(fontfamily = font, fontsize = size * scale, fontface = face, col = col))
+    }
+    line <- function(x, y, x2, y2, col = "#333333", width = 5, type = 1) {
+      grid.segments(x, y, x2, y2, default.units = "native",
+                    gp = gpar(col = col, lwd = lw(width), lty = type, lineend = "butt"))
+    }
+    frame <- function(x, y, x2, y2, col = "#333333", width = 9, fill = NA) {
+      grid.rect((x+x2)/2, (y+y2)/2, width = x2-x, height = y2-y,
+                default.units = "native", gp = gpar(col = col, fill = fill, lwd = lw(width)))
+    }
+    draw <- function(x, y, col, width, id = NULL) {
+      grid.polyline(x, y, id = id, default.units = "native",
+                    gp = gpar(col = col, lwd = lw(width), lineend = "butt", linejoin = "round"))
+    }
+    points <- function(x, y, col, radius) {
+      grid.circle(x, y, r = unit(radius * scale, "bigpts"), default.units = "native",
+                  gp = gpar(col = NA, fill = col))
+    }
+    axes <- function(left, top, right, bottom, xr, yr, xt, yt, xl = xt, yl = yt,
+                     xs = 108, ys = 108, border = 9, xpad = .05, ypad = .05) {
+      rescale <- function(v, limits, pad) {
+        pad <- rep_len(pad, 2)
+        (pad[1] + (v - limits[1])/diff(limits)) / (1 + sum(pad))
+      }
+      X <- function(v) left + (right - left) * rescale(v, xr, xpad)
+      Y <- function(v) bottom - (bottom - top) * rescale(v, yr, ypad)
+      line(X(xt), top, X(xt), bottom, "#E5E7EB")
+      line(left, Y(yt), right, Y(yt), "#E5E7EB")
+      finish <- function() {
+        frame(left, top, right, bottom, width = border)
+        if (!is.null(xl)) {
+          line(X(xt), bottom, X(xt), bottom + 22)
+          txt(X(xt), bottom + if (xs < 75) 70 else if (xs == 103) 81 else 85, xl, xs)
+        }
+        if (!is.null(yl)) {
+          line(left - 22, Y(yt), left, Y(yt))
+          txt(left - 41, Y(yt), yl, ys, adj = 1)
+        }
+      }
+      list(x = X, y = Y, finish = finish)
+    }
+
+    txt(c(210,2954,236,281,239), c(246,258,1988,4150,5404), LETTERS[1:5], 163)
+    a <- axes(520, 366, 2680, 1739, range(obs$day), range(height), seq(0,100,25),
+              c(.5,1), yl = c("0.5","1.0"), xs = 103, ys = 103, border = 5)
+    draw(rep(a$x(obs$day), ncol(height)), a$y(c(height)), adjustcolor("#9CA3AF", .25), 5.1,
+         rep(seq_len(ncol(height)), each = nrow(height)))
+    draw(a$x(obs$day), a$y(rowMeans(height)), "#0072B2", 16)
+    a$finish()
+    txt(261, 1021, "Plant height (m)", rot = 90)
+    txt(1489, 1975, "Time (days)")
+
+    pushViewport(viewport(xscale = c(0,F4W/px), yscale = c(F4H/px,0)))
+    qq(scale * px)
+    popViewport()
+    txt((3199.5 + 436.45*(0:4)), 1821, 0:4, 103)
+    txt(2867, 1024, expression("Observed "*symbol("-")*"log("*italic(p)*")"), 126, rot = 90)
+    txt(4111, 1992, expression("Expected "*symbol("-")*"log("*italic(p)*")"), 126)
+
+    s <- z[z$mapped, ]
+    chr <- match(s$chr, chromosomes)
+    lengths <- as.numeric(tapply(s$pos, chr, max))
+    offset <- c(0, head(cumsum(lengths), -1))
+    pos <- offset[chr] + s$pos
+    score <- -log10(s$mix)
+    ymax <- 1.35 * max(score)
+    b <- axes(379.5, 2057, 5361, 3926.5, range(pos), c(0,ymax),
+              offset + lengths/2, seq(0, ymax, 2), xl = sub("^chr", "", chromosomes),
+              xs = 70, xpad = .005)
+    marked <- c("RAC875_rep_c105718_304", "RAC875_rep_c105718_585", "Kukri_c31546_66",
+                "wsnp_Ex_c1894_3575749", "BS00091002_51", "RFL_Contig497_1114",
+                "BS00068094_51", "Excalibur_c29600_173", "RAC875_c10194_673", "wsnp_Ex_c7168_12311649")
+    label <- c("TMK1 (4B)", "TMK1 (4D)", "SPS1", "TraesCS3A02G440700", "TraesCS3A02G423800",
+               "HAC1", "CPR5", "MFAP1", "RHC1A", "bHLH089")
+    ids <- match(marked, s$marker)
+    stopifnot(!anyNA(ids))
+    x <- b$x(pos)
+    y <- b$y(score)
+    points(x, y, rep(c("#1F78B4","#FF7F00","#6A3D9A"),7)[chr], 11.2)
+    cuts <- c("#D62728", "#7F7F7F")
+    line(379.5, b$y(limits), 5361, b$y(limits), cuts, 10.65, "44")
+    points(x[ids], y[ids], cuts[1], 18.3)
+    dx <- c(-239, 165, 178, 520, -280, -714, -174, -410, -37, 268)
+    dy <- c(-87, 65, -41, 122, -100, -264, 54, 215, 234, 89)
+    line(x[ids], y[ids], x[ids] + c(-29,27,66,90,-124,-701,-49,-386,-38,82),
+         y[ids] + c(-62,10,-12,97,-51,-218,17,149,178,57), "#6B7280", 5.4)
+    txt(x[ids] + dx, y[ids] + dy - 5.2, label, 79.5, col = "#111111")
+    frame(3670, 2120, 5200, 2320, NA, fill = "white")
+    line(c(3733,4460), c(2204,2198), c(3880,4607), c(2204,2198), cuts, 12, "44")
+    txt(c(4174,4917), c(2204,2198), c("Bonferroni","Suggestive"), 92)
+    b$finish()
+    txt(2962, 4136, "Chromosome")
+    txt(142, 3034, expression(symbol("-")*"log("*italic(p)*")"), 124, rot = 90)
+
+    colours <- c("#0072B2", "#E69F00", "#009E73")
+    titles <- c(loci[1:2], "SPS1 (3A)", "bHLH089 (5A)")
+    days <- range(g$day)
+    days[2] <- days[2] + .02 * diff(days)
+    yr <- range(g$fit_m)
+    yr_sd <- range(0, sd$genetic_sd_m)
+    for (i in seq_along(focal)) {
+      left <- 649 + (i-1)*1192.3
+      right <- left + 1148
+      frame(left, 4294, right, 4396, "#D1D5DB", 5, "#F3F4F6")
+      txt((left+right)/2, 4342, titles[i], 90)
+      d <- axes(left, 4396, right, 5299, days, yr, c(0,50,100), (1:5)/5,
+                xl = NULL, yl = if (i == 1) sprintf("%.1f", (1:5)/5), xpad = c(.01,.24))
+      curves <- g[g$marker == focal[i], ]
+      curves <- curves[order(curves$dose, curves$day), ]
+      draw(d$x(curves$day), d$y(curves$fit_m), colours[unique(curves$dose)+1], 19,
+           match(curves$dose, unique(curves$dose)))
+      ends <- curves[curves$day == max(curves$day), ]
+      ends <- ends[order(ends$fit_m), ]
+      dy <- d$y(ends$fit_m)
+      for (j in seq_along(dy)[-1L]) dy[j] <- min(dy[j], dy[j-1] - 63)
+      dy <- dy + max(0, 4431 - min(dy))
+      txt(d$x(days[2]), dy, ends$genotype, 79, 0, colours[ends$dose+1], 2)
+      d$finish()
+      yt <- seq(0, yr_sd[2], .01)
+      e <- axes(left, 5344, right, 6247, days, yr_sd, c(0,50,100), yt,
+                yl = if (i == 1) sprintf("%.2f", yt), xpad = c(.01,.24))
+      line(left, e$y(0), right, e$y(0), "#9CA3AF", 7.5, "44")
+      effect <- sd[sd$marker == focal[i], ]
+      draw(e$x(effect$day), e$y(effect$genetic_sd_m), "#7B2CBF", 19)
+      e$finish()
+    }
+    txt(309, 4830, "Plant height (m)", rot = 90)
+    txt(309, 5966, "Genetic effect", rot = 90)
+    txt(2841, 6505, "Time (days)")
+    popViewport()
   }
   draw6a <- function(){
    txt(1.8,4.4,"A",14.5,adj=0)
@@ -645,12 +779,7 @@ plot_height_2016 <- function() {
    draw6b()
    popViewport()
   }
-  if (is_official) {
-    base <- template()
-    cairo_pdf(file.path(figure_dir, "Figure4.pdf"), width = 183/25.4, height = 183*F4H/F4W/25.4,
-              family = font, bg = "white", fallback_resolution = 600)
-    tryCatch(draw4(base), finally = dev.off())
-  }
+  draw4()
   cairo_pdf(file.path(figure_dir, "FigureS6.pdf"), width = cw/25.4, height = ch/25.4,
             family = font, bg = "white", fallback_resolution = 600)
   tryCatch(draw6(), finally = dev.off())
@@ -829,99 +958,6 @@ plot_height_years <- function() {
    }
    tx("Time (days)",(L+R)/2,y2+h2+7.6,11.35)
   }
-  draw_fresh4 <- function() {
-    obs <- read.delim(file.path(dat, "phenotype_height_FPWW012_matrix.tsv.gz"), check.names = FALSE)
-    info <- read_src("methods.csv")
-    scan <- read.delim(file.path(dat, "height_2016.tsv.gz"))
-    cairo_pdf(file.path(figure_dir, "Figure4.pdf"), width = W / 25.4,
-              height = 220 / 25.4, family = font, bg = "white")
-    on.exit(dev.off())
-    grid.newpage()
-    pushViewport(viewport(width = unit(W, "mm"), height = unit(220, "mm"),
-                          xscale = c(0, W), yscale = c(220, 0), gp = gpar(fontfamily = font)))
-    letter("A", 5)
-    mat <- as.matrix(obs[, -(1:2)])
-    a <- axes(L, 7, 75, 45, c(-3, 105), c(.06, max(mat) * 1.03),
-              seq(0, 100, 25), seq(.2, 1.3, .2))
-    tr(rep(a$x(obs$day), ncol(mat)), a$y(c(mat)), adjustcolor("#9CA3AF", .25), .145,
-       rep(seq_len(ncol(mat)), each = nrow(mat)))
-    tr(a$x(obs$day), a$y(rowMeans(mat)), blue, .56)
-    a$end()
-    tx("Time (days)", L + 37.5, 61, 10.4)
-    tx("Plant height (m)", 4.2, 29.5, 10.4, rot = 90)
-
-    tx("B", 94, 5, 15.4, 0)
-    y <- -log10(sort(scan$mix))
-    x <- -log10((seq_along(y) - .5)/length(y))
-    ymax <- max(5.6, ceiling(max(y) + .1))
-    b <- axes(106, 7, R - 106, 45, c(-.2, 4.8), c(-.2, ymax), 0:4, 0:floor(ymax))
-    ln(b$x(0), b$y(0), b$x(4.8), b$y(4.8), border, .23, "43")
-    dot(b$x(x), b$y(y), .36, adjustcolor(blue, .78))
-    tx(sprintf("mixFunMap (\u03bb = %.3f)", info$lambda[1]), 109, 10.5, 9, 0)
-    b$end()
-    tx(expression(Expected~-log[10](italic(P))), (R + 106) / 2, 61, 10.4)
-    tx(expression(Observed~-log[10](italic(P))), 96, 29.5, 10.4, rot = 90)
-
-    letter("C", 66)
-    z <- s[s$year == 2016, ]
-    mid <- (offset + maxbp / 2) / sum(maxbp)
-    cmax <- max(7, ceiling(max(z$yy)) + 1.5)
-    a <- axes(L, 69, span, 53, c(-.004, 1.004), c(-.28, cmax), mid, seq(0, cmax, 2),
-              xlab = chr, xsize = 7.25)
-    dot(a$x(z$xx), a$y(z$yy), .26, z$col)
-    ln(L, a$y(-log10(c(significant, suggestive))), R, a$y(-log10(c(significant, suggestive))),
-       c(red, gray), .28, "53")
-    ln(c(R - 50, R - 25), 66, c(R - 44, R - 19), 66, c(red, gray), .3, "53")
-    tx("Bonferroni", R - 43, 66, 8.5, 0)
-    tx("Suggestive", R - 18, 66, 8.5, 0)
-    hits <- z[match(focal, z$marker), ]
-    for (i in 1:4) {
-      xx <- a$x(hits$xx[i])
-      yy <- a$y(hits$yy[i])
-      side <- c(-1, 1, -1, 1)[i]
-      ln(xx, yy, xx + 4 * side, yy - 6, guides, .2)
-      tx(loci[i], xx + 4.5 * side, yy - 6, 8.1, if (side > 0) 0 else 1)
-      dot(xx, yy, .56, red)
-    }
-    a$end()
-    tx("Chromosome", (L + R) / 2, 130.5, 10.4)
-    tx(expression(-log[10](italic(P))), 4.2, 95.5, 10.4, rot = 90)
-
-    letter("D", 135)
-    letter("E", 175)
-    gap <- 2.35
-    w <- (span - 3 * gap) / 4
-    for (i in 1:4) {
-      z <- cg[cg$year == 2016 & cg$marker == focal[i], ]
-      x0 <- L + (w + gap) * (i - 1)
-      band(loci[i], x0, 135, w, 5.5, 9.2)
-      a <- axes(x0, 140.5, w, 31, c(-3, 128), c(.13, 1.17), c(0, 50, 100),
-                seq(.2, 1, .2), drawx = FALSE, drawy = i == 1)
-      ends <- z[z$day == max(z$day), ]
-      ends <- ends[order(ends$fit_m), ]
-      lab <- ends$fit_m
-      for (j in seq_along(lab)[-1]) lab[j] <- max(lab[j], lab[j - 1] + .108)
-      lab <- lab - max(0, max(lab) - 1.1)
-      for (j in seq_along(lab)) {
-        u <- z[z$dose == ends$dose[j], ]
-        col <- c(blue, amber, green)[ends$dose[j] + 1]
-        tr(a$x(u$day), a$y(u$fit_m), col, .54)
-        tx(ends$genotype[j], a$x(105), a$y(lab[j]), 7.4, 0, col = col)
-      }
-      a$end()
-      u <- gs[gs$year == 2016 & gs$marker == focal[i], ]
-      upper <- max(.032, max(gs$genetic_sd_m) * 1.03)
-      b <- axes(x0, 173.5, w, 31, c(-3, 128), c(-.001, upper), c(0, 50, 100),
-                seq(0, upper, .01), drawy = i == 1)
-      tr(b$x(u$day), b$y(u$genetic_sd_m), purple, .54)
-      b$end()
-    }
-    tx("Plant height (m)", 4.2, 156, 9.5, rot = 90)
-    tx("Genetic effect", 4.2, 189, 9.5, rot = 90)
-    tx("Time (days)", (L + R) / 2, 214, 10.4)
-    popViewport()
-  }
-  if (!is_official) draw_fresh4()
   cairo_pdf(file.path(figure_dir, "FigureS5.pdf"), width = W/25.4, height = H/25.4,
             family = font, bg = "white", fallback_resolution = 600)
   on.exit(dev.off())
@@ -936,7 +972,6 @@ plot_height_years <- function() {
 
 if (mode != "check") {
   if (!capabilities("cairo")) stop("Cairo PDF support is required.")
-  if (is_official && !requireNamespace("tiff", quietly = TRUE)) stop("Install tiff to redraw Figure 4.")
   suppressPackageStartupMessages(library(grid))
 }
 if (mode == "full") run_height()
